@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  logback.xml - Logging configuration for the distributed systems simulator.
+
+  Design rationale:
+    - Console appender only (no file appender) to keep the development
+      experience simple.  For production/batch runs, redirect stdout to
+      a file (e.g., sbt "simCli/run ..." > simulation.log).
+    - The pattern includes a millisecond timestamp, thread name, log level,
+      and a truncated logger name so that log lines are informative but not
+      overwhelmingly long.
+    - The edu.uic.cs553 package is set to DEBUG to capture algorithm-level
+      detail, while Akka itself stays at INFO to reduce noise.
+-->
+<configuration>
+
+  <!-- ══════════════════════════════════════════════════════════════════
+       Console Appender
+       Writes log output to stdout with a human-readable pattern.
+       ══════════════════════════════════════════════════════════════════ -->
+  <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+    <encoder>
+      <!--
+        Pattern breakdown:
+          %d{HH:mm:ss.SSS}  - Timestamp with millisecond precision
+          [%thread]          - Thread name (useful for Akka dispatcher diagnosis)
+          %-5level           - Log level, left-padded to 5 chars (DEBUG, INFO, etc.)
+          %logger{36}        - Logger name truncated to 36 chars
+          %msg               - The actual log message
+          %n                 - Platform-specific newline
+      -->
+      <pattern>%d{HH:mm:ss.SSS} [%thread] %-5level %logger{36} - %msg%n</pattern>
+    </encoder>
+  </appender>
+
+  <!-- ══════════════════════════════════════════════════════════════════
+       Logger: edu.uic.cs553 (our project code)
+       Set to DEBUG to capture algorithm trace messages, node state
+       transitions, and edge-label enforcement decisions.
+       ══════════════════════════════════════════════════════════════════ -->
+  <logger name="edu.uic.cs553" level="DEBUG" />
+
+  <!-- ══════════════════════════════════════════════════════════════════
+       Logger: Akka framework
+       Set to INFO to suppress verbose actor lifecycle and dispatcher
+       messages that clutter the output during normal operation.
+       ══════════════════════════════════════════════════════════════════ -->
+  <logger name="akka" level="INFO" />
+
+  <!-- ══════════════════════════════════════════════════════════════════
+       Root Logger
+       Catches all loggers not explicitly configured above.
+       INFO is a good default: warnings and errors always show, debug
+       messages from third-party libraries are suppressed.
+       ══════════════════════════════════════════════════════════════════ -->
+  <root level="INFO">
+    <appender-ref ref="CONSOLE" />
+  </root>
+
+</configuration>

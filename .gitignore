@@ -1,0 +1,24 @@
+# sbt build artifacts
+target/
+project/target/
+project/project/
+
+# IDE
+.idea/
+*.iml
+.bsp/
+.metals/
+.vscode/
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Runtime outputs
+output/
+outputs/
+*.log
+
+# Prompt file (not part of submission)
+claude-code-prompt.md
