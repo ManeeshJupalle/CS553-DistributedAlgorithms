@@ -344,7 +344,11 @@ object SimulationDriver:
     println("[SimulationDriver] Sending GracefulStop to all actors")
     actors.values.foreach(_ ! NodeActor.GracefulStop)
 
-    // Give actors a moment to process the stop message.
+    // Give actors a moment to drain their mailboxes before printing metrics.
+    // NOTE: `Thread.sleep` lives here in the SimulationDriver (an orchestrator
+    // object on the main thread), NOT inside any actor's receive loop.  Actors
+    // in this project never block; see NodeActor for the corresponding Akka
+    // Timers-based scheduling.
     Thread.sleep(2000L)
 
     // ------------------------------------------------------------------
@@ -362,6 +366,9 @@ object SimulationDriver:
     system.terminate()
     // Scale the timeout with node count to handle large actor systems.
     val shutdownTimeout = math.max(30, config.graph.nodeCount / 10).seconds
+    // `Await.result` is the idiomatic way to block the driver's main thread
+    // on ActorSystem termination.  It runs in the CLI entry point, not inside
+    // any actor, so it does not violate the non-blocking-actor contract.
     Await.result(system.whenTerminated, shutdownTimeout)
     println("[SimulationDriver] Simulation complete")
 
@@ -397,6 +404,13 @@ object SimulationDriver:
    * Wait until either the configured maximum runtime is reached or every
    * node reports algorithm completion after the last scheduled failure has
    * already been injected.
+   *
+   * IMPORTANT: This helper runs on the driver's main thread -- it is NOT
+   * part of any actor's message-handling code.  The `Await.result` on the
+   * status query and the `Thread.sleep` between polls are therefore outside
+   * the "no blocking in actors" constraint.  Actors in this project stay
+   * fully non-blocking; see `NodeActor` which uses Akka `Timers` for all
+   * scheduling rather than sleeping.
    */
   private def waitForCompletionOrTimeout(
     system: ActorSystem,

@@ -20,5 +20,11 @@ output/
 outputs/
 *.log
 
+# Demo artifacts (video, screen recordings) -- submitted via Teams, not git
+*.mp4
+*.mov
+*.mkv
+*.webm
+
 # Prompt file (not part of submission)
 claude-code-prompt.md

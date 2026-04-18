@@ -38,6 +38,19 @@ sbt compile
 sbt test
 ```
 
+## One-shot experiment run
+For graders on a clean machine, the `scripts/` directory contains a single
+command that compiles, runs all tests, executes all three experiments, and
+demonstrates the graph-artifact replay:
+
+```bash
+# macOS / Linux / Git Bash on Windows
+./scripts/run-experiments.sh
+
+# Windows cmd / PowerShell
+scripts\run-experiments.bat
+```
+
 ## Run
 Each experiment is driven by a config file in `conf/`.
 
