@@ -12,6 +12,12 @@ import edu.uic.cs553.algorithm.*
 class NodeActorSpec extends TestKit(ActorSystem("test-system"))
   with AnyFlatSpecLike with Matchers with ImplicitSender with BeforeAndAfterAll:
 
+  private class CompleteAlgorithm extends DistributedAlgorithm:
+    override def name: String = "complete"
+    override def onInit(ctx: NodeContext): Unit = ()
+    override def onMessage(ctx: NodeContext, from: Int, msg: AlgorithmMessage): Unit = ()
+    override def isComplete(ctx: NodeContext): Boolean = true
+
   override def afterAll(): Unit = TestKit.shutdownActorSystem(system)
 
   "NodeActor" should "initialize correctly and respond to GracefulStop without crashing" in {
@@ -21,7 +27,8 @@ class NodeActorSpec extends TestKit(ActorSystem("test-system"))
 
     actor ! NodeActor.Init(
       neighbors = Map(1 -> probe.ref),
-      allowedOnEdge = Map(1 -> Set("CONTROL", "PING")),
+      inboundAllowedOnEdge = Map(1 -> Set("CONTROL", "PING")),
+      outboundAllowedOnEdge = Map(1 -> Set("CONTROL", "PING")),
       pdf = Map("PING" -> 1.0),
       tickEnabled = false,
       tickInterval = 100.millis,
@@ -43,7 +50,8 @@ class NodeActorSpec extends TestKit(ActorSystem("test-system"))
 
     actor ! NodeActor.Init(
       neighbors = Map(0 -> probe.ref),
-      allowedOnEdge = Map(0 -> Set("CONTROL", "PING")),
+      inboundAllowedOnEdge = Map(0 -> Set("CONTROL", "PING")),
+      outboundAllowedOnEdge = Map(0 -> Set("CONTROL", "PING")),
       pdf = Map("PING" -> 1.0),
       tickEnabled = false,
       tickInterval = 100.millis,
@@ -70,7 +78,8 @@ class NodeActorSpec extends TestKit(ActorSystem("test-system"))
     // Init with edge that only allows CONTROL
     actor ! NodeActor.Init(
       neighbors = Map(0 -> probe.ref),
-      allowedOnEdge = Map(0 -> Set("CONTROL")),
+      inboundAllowedOnEdge = Map(0 -> Set("CONTROL")),
+      outboundAllowedOnEdge = Map(0 -> Set("CONTROL")),
       pdf = Map("PING" -> 1.0),
       tickEnabled = false,
       tickInterval = 100.millis,
@@ -88,5 +97,48 @@ class NodeActorSpec extends TestKit(ActorSystem("test-system"))
 
     // The message should have been dropped (recorded in metrics).
     // We verify the actor doesn't crash and can still handle a graceful stop.
+    actor ! NodeActor.GracefulStop
+  }
+
+  it should "respect outbound edge labels when generating traffic on ticks" in {
+    val metrics = new MetricsCollector()
+    val actor = system.actorOf(NodeActor.props(3, metrics))
+    val probe = TestProbe()
+
+    actor ! NodeActor.Init(
+      neighbors = Map(4 -> probe.ref),
+      inboundAllowedOnEdge = Map(4 -> Set("PING")),
+      outboundAllowedOnEdge = Map(4 -> Set.empty),
+      pdf = Map("PING" -> 1.0),
+      tickEnabled = true,
+      tickInterval = 50.millis,
+      seed = 42L,
+      algorithms = Nil
+    )
+
+    probe.expectNoMessage(200.millis)
+    actor ! NodeActor.GracefulStop
+  }
+
+  it should "report completion status for the hosted algorithms" in {
+    val metrics = new MetricsCollector()
+    val actor = system.actorOf(NodeActor.props(4, metrics))
+    val probe = TestProbe()
+
+    actor ! NodeActor.Init(
+      neighbors = Map(5 -> probe.ref),
+      inboundAllowedOnEdge = Map(5 -> Set("CONTROL")),
+      outboundAllowedOnEdge = Map(5 -> Set("CONTROL")),
+      pdf = Map("PING" -> 1.0),
+      tickEnabled = false,
+      tickInterval = 100.millis,
+      seed = 42L,
+      algorithms = List(new CompleteAlgorithm())
+    )
+
+    Thread.sleep(100)
+
+    actor ! NodeActor.GetCompletionStatus
+    expectMsg(NodeActor.CompletionStatus(4, complete = true))
     actor ! NodeActor.GracefulStop
   }

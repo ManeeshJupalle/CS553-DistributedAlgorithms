@@ -1,6 +1,6 @@
-# CS 553 -- Distributed Systems Simulation Pipeline: Technical Report
+# CS 553 Distributed Systems Simulation Pipeline: Technical Report
 
-**Course:** CS 553 Distributed Systems, University of Illinois Chicago
+**Course:** CS 553 Distributed Systems, University of Illinois Chicago  
 **UIN:** 652169334
 
 ---
@@ -10,599 +10,429 @@
 1. [Design Decisions](#1-design-decisions)
 2. [Message Protocol Design](#2-message-protocol-design)
 3. [Edge Label Enforcement](#3-edge-label-enforcement)
-4. [PDF Sampling](#4-pdf-sampling)
+4. [Traffic and PDF Handling](#4-traffic-and-pdf-handling)
 5. [Algorithm Descriptions](#5-algorithm-descriptions)
 6. [How Algorithms Plug into the Runtime](#6-how-algorithms-plug-into-the-runtime)
 7. [Experiment Design](#7-experiment-design)
+7.5 [Computation Initiation and Graph Intake](#75-computation-initiation-and-graph-intake)
 8. [Metrics and Observability](#8-metrics-and-observability)
 
 ---
 
 ## 1. Design Decisions
 
-### Multi-Module Architecture
+### Multi-module architecture
 
-The project is organized into four sbt modules:
+The project is split into four sbt modules:
 
-| Module | Depends On | Key Responsibility |
+| Module | Depends On | Responsibility |
 |---|---|---|
-| `sim-core` | (none) | Graph model, edge labels, PDF distributions, config parsing, algorithm/context traits |
-| `sim-algorithms` | `sim-core` | Concrete algorithm implementations (Echo with Extinction, Peterson-Kearns) |
-| `sim-runtime-akka` | `sim-core`, `sim-algorithms` | Akka Classic actor runtime, envelope routing, metrics |
-| `sim-cli` | `sim-runtime-akka` | CLI entry point and argument parsing |
+| `sim-core` | none | Graph model, graph generation, JSON serialization, PDF utilities |
+| `sim-algorithms` | `sim-core` | `DistributedAlgorithm`, `NodeContext`, Echo, Peterson-Kearns |
+| `sim-runtime-akka` | `sim-core`, `sim-algorithms` | Akka Classic runtime, config parsing, driver, metrics |
+| `sim-cli` | `sim-runtime-akka` | Command-line entry point and override handling |
 
-**Rationale.** This layering enforces a strict dependency rule: algorithms depend only on abstract traits defined in `sim-core` and never import Akka. This means algorithm logic can be unit-tested with a mock `NodeContext` implementation -- no actor system required. The graph model, probability distributions, and configuration parsing are similarly isolated, making them independently testable and reusable.
+This keeps graph/domain code separate from the actor runtime and keeps the CLI thin.
 
-### Plugin-Based Algorithm Interface
+### Why Akka Classic
 
-Algorithms implement the `DistributedAlgorithm` trait defined in `sim-core`. The runtime discovers and instantiates algorithms by name (a string in the config file), and interacts with them through a fixed lifecycle interface. Adding a new algorithm requires:
+Akka Classic is a course requirement and maps cleanly onto the simulation model:
 
-1. Creating a new class that extends `DistributedAlgorithm` in `sim-algorithms`.
-2. Registering its name in the algorithm factory.
+- one actor per graph node
+- mailbox-driven event handling
+- simple timer support for periodic ticks
+- direct `ActorRef` wiring for graph topology
 
-No changes to the runtime, actor system, or CLI are needed. This plugin architecture keeps algorithm development decoupled from infrastructure concerns.
+### Why the runtime normalizes random graphs to bidirectional form
 
-### Separation of Graph Model from Runtime
+`GraphGenerator.generateErdosRenyi` produces directed edges. For simulation runs, the driver converts random graphs to `asUndirected` before wiring actors so that:
 
-The graph data structure (nodes, edges, adjacency, edge labels) is a pure data model in `sim-core`. It has no knowledge of actors, messages, or scheduling. The runtime in `sim-runtime-akka` reads the graph, creates one actor per node, and wires up actor references according to the adjacency list. This separation means the same graph model could be used with a different runtime (e.g., a single-threaded simulator for debugging, or a distributed deployment across JVMs).
+- Echo with Extinction runs on the undirected topology it expects
+- reverse edge labels are explicit instead of being inferred implicitly at runtime
+- inbound and outbound edge filtering can remain directional and still match the communication graph
 
-### Choice of Akka Classic over Typed
+### Why `CONTROL` is reserved for algorithm traffic
 
-Akka Classic is a project requirement for CS 553. Beyond the requirement, Classic's untyped receive blocks are a natural fit for this simulation: each node must handle a heterogeneous mix of message types (algorithm-specific messages, background traffic, control signals, metric queries). In Akka Typed, this would require defining a union message type or using message adapters, adding complexity without clear benefit for this use case.
-
-Classic's `context.actorSelection` and `ActorRef` passing also simplify the dynamic topology setup: the `SimulationDriver` creates all node actors, then sends each one its neighbor list as `ActorRef` values. In Typed, this wiring would require more ceremony.
+Algorithm messages always use the `CONTROL` channel. That keeps the control plane stable while still allowing experiments to restrict data-plane traffic such as `PING`, `GOSSIP`, `WORK`, and `ACK`.
 
 ---
 
 ## 2. Message Protocol Design
 
-### Sealed Trait Hierarchies
+### `NodeActor.Msg`
 
-The message protocol is organized into three sealed trait hierarchies:
+The Akka runtime actor understands:
 
-**`NodeActor.Msg`** -- the top-level message type received by `NodeActor`:
+- `Init`
+- `Envelope`
+- `ExternalInput`
+- `WorkItem`
+- `GracefulStop`
+- `GetCompletionStatus`
+- internal `Tick`
 
-- `Envelope` -- wraps an algorithm or traffic message with metadata (source node ID, edge label, timestamp).
-- `Tick` -- periodic timer signal that triggers background traffic generation and algorithm ticks.
-- `Initialize` -- carries the node's neighbor map (`Map[Int, ActorRef]`), its allowed edge labels, and the algorithm instance.
-- `Shutdown` -- signals the node to stop and report final metrics.
-- `GetStatus` -- diagnostic query for the node's current state.
+### Envelope format
 
-**`EchoMsg`** -- messages specific to the Echo with Extinction algorithm:
-
-- `EchoExplore(candidateId: Int)` -- wave exploration carrying a candidate leader ID.
-- `EchoEcho(candidateId: Int)` -- echo reply confirming convergence for a candidate.
-- `LeaderAnnounce(leaderId: Int)` -- final announcement of the elected leader.
-
-**`PKMsg`** -- messages specific to Peterson-Kearns Rollback Recovery:
-
-- `PKData(payload: Array[Byte], vectorClock: VectorClock, senderId: Int)` -- application data with causal metadata.
-- `PKCheckpointRequest` -- instructs a node to take a checkpoint.
-- `PKRollbackToken(failedNode: Int, dependencies: Map[Int, VectorClock])` -- token circulated on the ring carrying rollback dependency information.
-- `PKRollbackComplete(nodeId: Int)` -- acknowledgment that a node has completed its rollback.
-
-### Why Envelopes Carry Edge-Label Metadata
-
-Every message between nodes is wrapped in an `Envelope` that includes:
-
-- `from`: the sender's node ID
-- `label`: the edge label (e.g., CONTROL, DATA, ALGORITHM)
-- `payload`: the actual message content
-- `timestamp`: a logical timestamp for ordering
-
-The edge label in the envelope serves two purposes:
-
-1. **Enforcement.** Both the sender and receiver can check whether this label is allowed on the edge connecting them. This enables the edge-label restriction experiments.
-2. **Routing.** The `NodeActor` can route messages differently based on their label -- for example, CONTROL messages are always delivered to the algorithm, while DATA messages may be counted as background traffic.
-
-### How CONTROL Channel Is Guaranteed on All Edges
-
-During graph construction in `sim-core`, after all user-configured edge-label overrides are applied, the system performs a final pass over every edge and adds CONTROL to its allowed label set if it is not already present. This invariant is enforced in the `GraphBuilder` and cannot be overridden by configuration. It guarantees that algorithm control messages (initialization, termination, leader announcements, rollback tokens) can always be delivered regardless of how restrictive the edge-label configuration is.
-
-### Why `AlgorithmMessage` Base Trait Enables Algorithm-Agnostic Routing
-
-Both `EchoMsg` and `PKMsg` extend a common `AlgorithmMessage` marker trait. This allows the `NodeActor` to handle algorithm messages generically:
+Inter-node delivery uses:
 
 ```scala
-case Envelope(from, label, payload: AlgorithmMessage, ts) =>
-  algorithmInstance.onMessage(from, payload, nodeContext)
+Envelope(from: Int, kind: String, payload: AlgorithmMessage)
 ```
 
-The actor does not need to know which algorithm is running. It simply delegates any `AlgorithmMessage` to the algorithm instance's `onMessage` handler. This is the key mechanism that enables the plugin architecture: the runtime routes messages without understanding their semantics; the algorithm interprets them.
+Fields:
+
+- `from`: sender node id
+- `kind`: channel / message label, such as `CONTROL`, `PING`, `GOSSIP`, `WORK`, `ACK`
+- `payload`: algorithm-level payload
+
+`kind` is what the edge-label filter checks.
+
+### Echo message hierarchy
+
+Echo uses:
+
+- `Wave(initiatorId, senderId)`
+- `EchoReply(initiatorId, senderId)`
+- `LeaderAnnouncement(leaderId)`
+
+### Peterson-Kearns message hierarchy
+
+Peterson-Kearns uses:
+
+- `AppMessage(senderId, vectorTime, payload)`
+- `TakeCheckpoint(nodeId)`
+- `RollbackToken(failedNode, incarnation, vectorTime, rollbackSet, pass, changedInPass)`
+- `FailureNotice(nodeId)`
+- `RestartNotice(nodeId)`
+- `RecoveryComplete(failedNode, incarnation)`
+
+The rollback token now carries both:
+
+- a dependency frontier (`vectorTime`)
+- pass metadata (`pass`, `changedInPass`)
+
+That allows multiple traversals until the rollback frontier stabilizes.
 
 ---
 
 ## 3. Edge Label Enforcement
 
-### How `allowedOnEdge` Works
+### Directional filtering
 
-Each node maintains a map of type `Map[Int, Set[EdgeLabel]]`, keyed by neighbor node ID, whose values are the set of labels permitted on that edge. This map is populated during initialization from the HOCON configuration's `edgeLabeling.overrides` section, with CONTROL always added.
+Each node keeps two maps:
 
-For example, if the config specifies:
+- inbound allowed labels per neighbor
+- outbound allowed labels per neighbor
 
-```hocon
-edgeLabeling.overrides {
-  "0-1" = ["DATA"]
-}
-```
+The runtime enforces both:
 
-Then node 0's map will contain `1 -> Set(DATA, CONTROL)` and node 1's map will contain `0 -> Set(DATA, CONTROL)`.
+- inbound filtering in `NodeActor.handleEnvelope`
+- outbound filtering in `NodeContextImpl.send`
 
-Edges with no override entry default to allowing all configured message labels.
+This matters because the simulation now preserves directional restrictions instead of unioning them into one shared label set.
 
-### Inbound Filtering in `handleEnvelope`
+### Control plane vs data plane
 
-When `NodeActor` receives an `Envelope`, the `handleEnvelope` method checks:
+- Algorithm traffic uses `CONTROL`
+- Background traffic uses labels sampled from the configured `defaultPdf`
 
-```
-if allowedOnEdge(envelope.from) contains envelope.label then
-  deliver to algorithm or traffic handler
-else
-  increment droppedInbound counter
-  discard silently
-```
+This means restrictive edge-label experiments mainly affect sampled traffic, while the algorithm control plane remains connected.
 
-This is a safety net. Under normal operation, the outbound filter should have already prevented disallowed messages from being sent. The inbound filter catches cases where an actor reference is used directly, bypassing `NodeContext`.
+### Why `CONTROL` is always added
 
-### Outbound Filtering in `NodeContextImpl.send`
-
-When an algorithm or traffic generator calls `nodeContext.send(targetId, label, message)`, the `NodeContextImpl` checks the `allowedOnEdge` map before constructing and dispatching the `Envelope`:
-
-```
-if allowedOnEdge(targetId) contains label then
-  construct Envelope and send via ActorRef
-  increment sentOutbound counter
-else
-  increment droppedOutbound counter
-  do not send
-```
-
-This is the primary enforcement point. It prevents disallowed messages from ever entering the Akka message queue.
-
-### Why CONTROL Is Always Added to Every Edge
-
-The CONTROL label carries algorithm lifecycle messages: initialization handshakes, leader announcements, rollback tokens, termination signals, and health checks. If CONTROL were blockable, an experiment could accidentally partition the algorithm's control plane, making the simulation meaningless. By unconditionally adding CONTROL to every edge, the system guarantees that algorithms can always communicate their essential protocol messages regardless of how restrictive the data-plane labeling is.
-
-### How Experiments 1 and 3 Restrict Labels to Test Enforcement
-
-**Experiment 1** (sparse graph, 20 nodes, p=0.15) configures specific edges to allow only DATA, excluding ALGORITHM. This tests that:
-- Echo with Extinction messages routed as ALGORITHM are dropped on restricted edges.
-- The algorithm still converges because sufficient unrestricted edges exist.
-- Dropped message counters accurately reflect the enforcement.
-
-**Experiment 3** (dense graph, 50 nodes, p=0.4) applies a more aggressive labeling scheme, restricting many edges to CONTROL-only. This stress-tests the enforcement layer under high message volume and verifies that the algorithm's convergence time increases when fewer edges carry algorithm messages.
+The graph generators always add `CONTROL` to every edge label set. Without that, the control plane could be partitioned by a data-plane experiment and the distributed algorithm would become uninterpretable.
 
 ---
 
-## 4. PDF Sampling
+## 4. Traffic and PDF Handling
 
-Background traffic is generated according to a per-node probability distribution function (PDF). Each node samples from its PDF on every traffic tick to decide which neighbor to send a background message to.
+### Configured traffic
 
-### Uniform Distribution Construction
+Runtime traffic is driven by explicit HOCON probabilities:
 
-For a node with `k` neighbors, the Uniform distribution assigns probability `1/k` to each neighbor. The cumulative distribution function (CDF) is:
-
-```
-CDF(i) = (i + 1) / k    for i in 0..k-1
-```
-
-Construction is O(k) and sampling is O(log k) via binary search on the CDF.
-
-### Zipf Distribution with Configurable Skew
-
-The Zipf distribution assigns probability proportional to `1 / rank^s` where `rank` is the neighbor's position (1-indexed) and `s` is the skew parameter. For `k` neighbors:
-
-```
-P(i) = (1 / i^s) / H(k, s)
+```hocon
+traffic {
+  tickIntervalMs = 100
+  defaultPdf = [
+    { msg = "PING", p = 0.5 }
+    { msg = "WORK", p = 0.5 }
+  ]
+}
 ```
 
-where `H(k, s) = sum_{j=1}^{k} 1/j^s` is the generalized harmonic number.
+Each tick:
 
-- `s = 0` degenerates to Uniform.
-- `s = 1` is the classic Zipf distribution.
-- `s > 1` concentrates traffic heavily on the first-ranked neighbor.
+1. the node samples a message label from the configured PDF
+2. filters neighbors by outbound edge labels
+3. picks one eligible neighbor
+4. sends `TrafficPing(msgType)` inside an `Envelope`
 
-The skew parameter is configurable in the HOCON config (`traffic.skew`).
+### PDF families and per-node overrides
 
-### Inverse-CDF Sampling Algorithm
+`sim-core` contains `PDFSampler` and `DistributionFamily`. Configs may request a
+family explicitly:
 
-Both distributions use the same sampling procedure:
+```hocon
+traffic {
+  family   = "zipf"
+  zipfSkew = 1.0
+}
+```
 
-1. Precompute the CDF array during construction: `CDF[i] = sum_{j=0}^{i} P(j)`.
-2. On each sample, draw a uniform random value `u` in `[0, 1)`.
-3. Binary search the CDF array for the smallest index `i` such that `CDF[i] >= u`.
-4. Return `i` as the selected neighbor index.
+When set, the runtime asks `PDFSampler.buildPDF` to synthesise the distribution
+over the non-`CONTROL` message types (ranked in `messages.types` order). If an
+explicit `defaultPdf` table is also present it wins, which keeps legacy configs
+bit-for-bit reproducible.
 
-This yields O(log k) sampling time per tick.
+Configs can override the base PDF per node:
 
-### Determinism Under Fixed Seed
+```hocon
+traffic.perNode = [
+  { node = 0, pdf = [ { msg = "WORK", p = 0.8 }, { msg = "PING", p = 0.2 } ] }
+]
+```
 
-The traffic generator accepts an RNG seed from the configuration. All random draws (both for neighbor selection and for deciding whether to send at all) use a `scala.util.Random` instance initialized with this seed. Given the same seed, the same sequence of traffic decisions is produced on every run.
+The driver resolves the PDF for each node as `perNode[id].getOrElse(basePdf)`
+and threads it into the graph generator via a `pdfFor: Int => Map` selector.
+Experiment 3 uses this to make nodes 0 and 1 emit mostly `WORK` traffic while
+the rest of the graph follows a Zipf(1.0) distribution.
 
-Note that determinism of the overall simulation also depends on Akka's message scheduling, which is inherently nondeterministic. The traffic seed controls only the traffic generation decisions, not message delivery order.
+### Determinism
 
-### Validation (Sum-to-1 Check)
+Determinism comes from:
 
-During PDF construction, the system verifies that the probability values sum to 1.0 (within a floating-point tolerance of 1e-9). If the sum deviates, a warning is logged and the probabilities are renormalized. This guards against accumulation of floating-point rounding errors, particularly for Zipf distributions with many neighbors and high skew.
+- graph seed in `graph.seed`
+- per-node traffic RNG seed derived from `graph.seed + nodeId`
+
+Akka scheduling still introduces normal runtime nondeterminism in message ordering.
 
 ---
 
 ## 5. Algorithm Descriptions
 
-### Echo Algorithm with Extinction (Leader Election)
+### Echo with Extinction
 
-#### State Machine
+Echo elects the maximum node id.
 
-Each node maintains the following state for the Echo algorithm:
+Per-node state includes:
 
-- `highestSeen: Int` -- the highest candidate ID seen so far (initialized to the node's own ID).
-- `parent: Map[Int, Int]` -- maps candidate ID to the neighbor that first sent an explore for that candidate.
-- `echoCount: Map[Int, Int]` -- maps candidate ID to the number of echoes received.
-- `neighborCount: Int` -- the node's degree (number of neighbors).
-- `decided: Boolean` -- whether the node has determined the final leader.
+- `currentWaveId`
+- `parent`
+- `expectedEchoes`
+- `receivedEchoes`
+- `decided`
+- `electedLeader`
 
-**State transitions:**
+Flow:
 
-```
-IDLE
-  |
-  | (on init) send EchoExplore(myId) to all neighbors
-  v
-EXPLORING
-  |
-  | (on receive EchoExplore(cid))
-  |   if cid > highestSeen:
-  |     highestSeen = cid
-  |     parent(cid) = sender
-  |     forward EchoExplore(cid) to all neighbors except sender
-  |     -> EXPLORING (for new candidate)
-  |   if cid <= highestSeen:
-  |     send EchoEcho(cid) back to sender immediately (extinct wave)
-  |
-  | (on receive EchoEcho(cid))
-  |   echoCount(cid) += 1
-  |   if cid == highestSeen AND echoCount(cid) == expectedEchoes:
-  |     if parent(cid) exists (not initiator):
-  |       send EchoEcho(cid) to parent(cid)
-  |       -> WAITING
-  |     if no parent (I am initiator of winning wave):
-  |       -> DECIDED (I am the leader)
-  v
-DECIDED
-  |
-  | send LeaderAnnounce(highestSeen) to all neighbors
-  v
-COMPLETE
-```
+1. initiators broadcast `Wave(myId, myId)`
+2. stronger waves extinguish weaker waves
+3. leaf nodes reply immediately with `EchoReply`
+4. once the initiator of the surviving wave receives every echo, it broadcasts `LeaderAnnouncement`
 
-#### Extinction Rule
+Completion condition:
 
-The extinction rule is the core mechanism that eliminates losing candidates. When a node receives an `EchoExplore` with a candidate ID that is not higher than `highestSeen`, the explore message is effectively dead -- no further forwarding occurs. The node immediately sends back an `EchoEcho` so that the sender's echo count advances, preventing deadlock.
+- `isComplete == true` once a leader has been decided on that node
 
-This ensures that at most one wave (the one carrying the globally highest ID) survives to completion. All other waves are "extinguished" as they encounter nodes that have already seen a higher ID.
+#### System assumptions and how the implementation matches them
 
-#### Echo Convergence
+| Assumption of the algorithm | How the runtime honors it |
+|---|---|
+| Undirected, connected communication graph | `SimulationDriver.run` calls `asUndirected` on every random graph before actor wiring, and `GraphGenerator.connectGraph` bridges disjoint Erdős-Rényi components so weak connectivity is guaranteed |
+| Asynchronous message passing (no synchronous rounds) | Akka Classic mailboxes deliver `Envelope` messages independently; no step-lock synchroniser is used |
+| Reliable, loss-free channels | Local-JVM Akka delivery (provider = local); no probabilistic drop stage in the runtime |
+| Multiple concurrent initiators are permitted | `initiators = "all"` is the default; each initiator independently launches its own wave and extinction picks the max id |
+| Algorithm control traffic must not be blocked by data-plane label filters | `CONTROL` is automatically added to every generated edge label set; `NodeContextImpl.send` always uses `CONTROL` for algorithm messages |
 
-For the winning wave (highest ID), convergence follows the standard echo algorithm:
+### Peterson-Kearns rollback recovery
 
-1. The explore messages form a spanning tree rooted at the initiator (the node with the highest ID).
-2. Leaf nodes (those that received explores from all neighbors for this candidate) immediately send echoes to their parent.
-3. Internal nodes wait until they have received echoes from all children before sending an echo to their parent.
-4. When the root receives echoes from all neighbors, the algorithm terminates.
+The Peterson-Kearns implementation models optimistic rollback recovery on a ring.
 
-#### Complexity Analysis
+Per-node state includes:
 
-- **Messages per wave:** Each wave sends at most 2E messages (one explore and one echo per edge direction). With E edges, each direction is traversed at most once per candidate.
-- **Number of waves:** At most n waves are initiated (one per node).
-- **Total messages:** O(n * E) in the worst case. In practice, extinction prunes most waves early, and the observed message count is significantly lower.
-- **Time complexity:** O(D) rounds for the winning wave, where D is the diameter of the graph.
+- mutable vector clock
+- checkpoint list
+- optimistic message log
+- ring successor
+- active/completed recovery rounds
 
----
+Normal operation:
 
-### Peterson-Kearns Rollback Recovery
+1. on each tick, the node may checkpoint periodically
+2. it sends an `AppMessage` to its ring successor
+3. vector clocks advance on send and receive
 
-#### Vector Clock Operations
+Failure handling:
 
-Each node `i` maintains a vector clock `VC_i` of dimension n (one entry per node). Operations:
+1. the failed node restores its latest checkpoint
+2. it creates `RollbackToken(..., pass = 1, changedInPass = false)`
+3. the token circulates around the ring
+4. nodes detecting orphan or transitive dependency events roll back
+5. when any node rolls back, it merges its restored vector clock into the token frontier and marks `changedInPass = true`
+6. when the token returns to the failed node:
+   - if `changedInPass == true`, another pass begins
+   - otherwise recovery completes and `RecoveryComplete` is flooded
 
-- **Local event:** `VC_i[i] += 1`
-- **Send event:** Increment local clock, then attach `VC_i` to the outgoing message.
-- **Receive event:** `VC_i[j] = max(VC_i[j], VC_msg[j])` for all j, then `VC_i[i] += 1`.
-- **Comparison:** `VC_a <= VC_b` iff `VC_a[j] <= VC_b[j]` for all j. If neither `VC_a <= VC_b` nor `VC_b <= VC_a`, the events are concurrent.
+This gives the implementation the multi-pass stabilization behavior described in the protocol narrative.
 
-#### Checkpoint Mechanism
+Completion condition:
 
-Nodes take checkpoints periodically (driven by the tick interval) and upon receiving a `PKCheckpointRequest`. Each checkpoint records:
+- `isComplete == true` when no recovery round is active and at least one recovery round has completed
 
-- The node's local application state (serialized).
-- The node's current vector clock.
-- The checkpoint sequence number.
-- The log of messages received since the last checkpoint.
+#### System assumptions and how the implementation matches them
 
-Checkpoints are stored in simulated stable storage (an in-memory list in the algorithm instance). In a real deployment, these would be written to persistent storage (disk, distributed file system, etc.).
+| Assumption of the algorithm | How the runtime honors it |
+|---|---|
+| Ring topology with well-defined successor per process | Experiment 2 sets `topology = "ring"`; `GraphGenerator.generateRing` produces bidirectional ring edges and `PetersonKearns.onInit` picks the ring successor as the neighbor with the smallest id strictly greater than the node's own id, wrapping to the smallest neighbor when the node holds the maximum id |
+| Asynchronous channels with FIFO delivery | Akka Classic guarantees per-pair FIFO between a given sender/receiver and delivers asynchronously via mailboxes; no synchroniser is used |
+| Fail-stop crash failures (no Byzantine behaviour) | The driver injects crashes through `ExternalInput("FAIL")` at configured timestamps; the node does not produce arbitrary output — it restores its last checkpoint and resumes |
+| Vector clocks track causal dependencies | Each `NodeActor` keeps a mutable `vectorClock: Map[Int, Int]` that is incremented on every `AppMessage` send and merged on receive |
+| Checkpoints are taken periodically and recorded locally | `onTick` triggers a checkpoint every `checkpointInterval` ticks; the checkpoint list is a `List[(incarnation, vectorClock)]` stored per process |
+| Optimistic message logging (senders log messages they have sent) | Each process appends outbound `AppMessage`s to `messageLog`; on rollback the log is truncated past the safe checkpoint so orphan events are discarded |
+| Failure detector triggers recovery at the failed process | The driver's `ExternalInput("FAIL")` is translated into a self-delivered `FailureNotice(nodeId)` at the failing actor, which plays the role of a perfect failure detector for that node: the failed process reacts by restoring its last checkpoint, incrementing its incarnation, and emitting the `RollbackToken` on the ring. Other processes learn of the failure implicitly when the token reaches them |
+| Multi-pass rollback until dependency frontier stabilises | `RollbackToken` carries `pass` and `changedInPass`; when the token returns to the failed node with `changedInPass = true`, a new pass begins with the merged vector-time frontier; otherwise recovery terminates and `RecoveryComplete` is flooded |
 
-#### Rollback Token Protocol
-
-When a failure is injected at node `f`:
-
-1. The runtime detects the failure and initiates recovery by creating a `PKRollbackToken` containing:
-   - `failedNode = f`
-   - `dependencies = { f -> VC_f_at_last_checkpoint }`
-
-2. The token is sent to `f`'s successor on the ring.
-
-3. Each node `i` that receives the token:
-   a. Checks for orphan events (see below).
-   b. If orphans are detected, rolls back to its last consistent checkpoint and adds its pre-rollback vector clock to the token's dependency map.
-   c. Forwards the token to the next node on the ring.
-
-4. The token circulates the entire ring. If any node rolled back (adding new dependencies), the token must circulate again because the new rollback may have created additional orphans at other nodes.
-
-5. The protocol terminates when the token completes a full traversal of the ring without any node rolling back.
-
-#### Orphan Event Detection
-
-An event `e` at node `i` is an **orphan** if it causally depends on an event at the failed node `f` that occurred after `f`'s last checkpoint. Formally:
-
-```
-e is orphan iff VC_e[f] > VC_checkpoint_f[f]
-```
-
-More generally, with transitive dependencies, event `e` at node `i` is an orphan if for any node `j` in the token's dependency map:
-
-```
-VC_e[j] > dependencies[j][j]
-```
-
-When orphans are detected, the node rolls back to its most recent checkpoint whose vector clock does not causally depend on any lost events. All messages logged after that checkpoint are discarded, and the node's state is restored from the checkpoint.
-
-#### Transitive Dependency Checking
-
-The rollback token's dependency map grows as nodes roll back. When node `i` rolls back, it adds its own entry to the map:
-
-```
-dependencies[i] = VC_i_at_restored_checkpoint
-```
-
-Subsequent nodes on the ring must now check against all entries in the dependency map, not just the originally failed node. This handles chains of causal dependence: if node `i` received a message from node `f` (after `f`'s checkpoint) and then sent a message to node `j`, then `j` may have orphans even though it never communicated directly with `f`.
-
-The multiple-traversal rule (circulate until stable) ensures that all transitive dependencies are resolved regardless of the ring's structure.
+Incarnation numbers guarantee that a second failure of the same process is treated as a new recovery round rather than a duplicate of the first, which is why experiment 2 sees two independent `RECOVERY COMPLETE` events (one for node 3 at t=5s and one for node 7 at t=15s).
 
 ---
 
 ## 6. How Algorithms Plug into the Runtime
 
-### `DistributedAlgorithm` Trait and `NodeContext` Bridge
+### Runtime-facing trait
 
-The `DistributedAlgorithm` trait (defined in `sim-core`) is the interface that all algorithm implementations must satisfy:
+Algorithms implement:
 
 ```scala
 trait DistributedAlgorithm:
+  def name: String
   def onInit(ctx: NodeContext): Unit
-  def onMessage(from: Int, msg: AlgorithmMessage, ctx: NodeContext): Unit
+  def onMessage(ctx: NodeContext, from: Int, msg: AlgorithmMessage): Unit
   def onTick(ctx: NodeContext): Unit
-  def isComplete: Boolean
+  def isComplete(ctx: NodeContext): Boolean
 ```
 
-The `NodeContext` trait provides the algorithm's interface to the outside world:
+### `NodeContext`
+
+Algorithms use:
 
 ```scala
 trait NodeContext:
-  def myId: Int
-  def neighbors: Set[Int]
-  def send(to: Int, label: EdgeLabel, msg: AlgorithmMessage): Unit
-  def broadcast(label: EdgeLabel, msg: AlgorithmMessage): Unit
+  def nodeId: Int
+  def neighbors: Map[Int, ActorRef]
+  def send(to: Int, msg: AlgorithmMessage): Unit
+  def broadcast(msg: AlgorithmMessage): Unit
   def log(message: String): Unit
-  def currentTime: Long
+  def emitMetric(key: String, value: Double): Unit
 ```
 
-Algorithms never see `ActorRef`, `ActorContext`, or any Akka type. They interact exclusively through `NodeContext`, which is implemented by `NodeContextImpl` in `sim-runtime-akka`.
+This keeps algorithm code independent from actor internals such as timers and receive loops.
 
 ### Lifecycle
 
-The algorithm lifecycle for each node is:
+1. `SimulationDriver` creates one algorithm instance per node
+2. `NodeActor` receives `Init`
+3. `onInit` runs once
+4. `onMessage` runs for each accepted `Envelope`
+5. `onTick` runs on periodic ticks
+6. the driver periodically polls `GetCompletionStatus`
+7. the run stops early only when:
+   - all nodes report completion, and
+   - all scheduled failures have already fired
 
-1. **`onInit(ctx)`** -- Called once when the node actor receives its `Initialize` message. The algorithm sets up its initial state (e.g., Echo starts its wave; Peterson-Kearns initializes its vector clock and takes an initial checkpoint).
-
-2. **`onMessage(from, msg, ctx)`** -- Called each time the node receives an `AlgorithmMessage` from a neighbor. This is the main event handler where algorithm logic executes. The `from` parameter identifies the sending node's ID; the algorithm uses `ctx.send` or `ctx.broadcast` to respond.
-
-3. **`onTick(ctx)`** -- Called periodically on each timer tick (controlled by `traffic.intervalMs` in the config). Algorithms can use this for periodic actions such as taking checkpoints (Peterson-Kearns) or checking termination conditions.
-
-4. **`isComplete`** -- Polled by the runtime after each message delivery and tick. When all nodes' algorithm instances report `isComplete == true`, the `SimulationDriver` initiates shutdown.
-
-### Algorithm Instances Are Created Per-Node
-
-The `SimulationDriver` creates one `DistributedAlgorithm` instance per node in the graph. Each instance has its own independent state. This mirrors the distributed systems model where each process has private memory. There is no shared mutable state between algorithm instances.
-
-The factory pattern is:
-
-```scala
-val algorithm: DistributedAlgorithm = config.algorithm.name match
-  case "echo-extinction" => new EchoExtinction()
-  case "peterson-kearns" => new PetersonKearns()
-```
-
-### Algorithms Are Decoupled from Akka
-
-Because algorithms depend only on the `NodeContext` trait (defined in `sim-core`, which has no Akka dependency), they can be tested without starting an actor system:
-
-```scala
-class MockNodeContext(val myId: Int, val neighbors: Set[Int]) extends NodeContext:
-  val sentMessages = mutable.Buffer[(Int, EdgeLabel, AlgorithmMessage)]()
-  def send(to: Int, label: EdgeLabel, msg: AlgorithmMessage): Unit =
-    sentMessages += ((to, label, msg))
-  // ... other method implementations
-```
-
-This enables fast, deterministic unit tests for algorithm correctness without the nondeterminism of actor scheduling.
+That prevents Peterson-Kearns runs from terminating after the first recovery when later failures are still scheduled.
 
 ---
 
 ## 7. Experiment Design
 
-### Experiment 1: Sparse Graph -- Echo with Extinction
+### Experiment 1: sparse random graph + Echo
 
-| Parameter | Value |
-|---|---|
-| Algorithm | Echo with Extinction |
-| Topology | Erdos-Renyi |
-| Nodes | 20 |
-| Edge probability | 0.15 |
-| Traffic distribution | Zipf (skew=1.0) |
-| Edge label restrictions | Selected edges restricted to DATA only |
-| Duration | 20 seconds |
+- 20 nodes
+- random topology with `p = 0.15`
+- all nodes initiate
+- edge labels restricted to `CONTROL` and `PING`
 
-**Purpose.** Tests the Echo algorithm's behavior under low connectivity. With p=0.15 and 20 nodes, the expected number of edges is approximately 28.5, producing a sparse but (usually) connected graph. The algorithm must converge despite limited paths between nodes.
+Expected behavior:
 
-The edge-label restrictions on selected edges test the enforcement layer: algorithm messages (labeled ALGORITHM) are blocked on restricted edges, forcing the algorithm to converge using only the unrestricted edges. This validates that edge-label enforcement works correctly and that the algorithm is resilient to partial connectivity.
+- Echo still converges because `CONTROL` remains available
+- `GOSSIP`, `WORK`, and `ACK` traffic is filtered on restricted edges
+- dropped-message counters increase because of traffic filtering
 
-**Expected observations:**
-- Convergence takes more rounds than on a dense graph.
-- Dropped message counters are non-zero on restricted edges.
-- The elected leader has the globally highest ID regardless of restrictions.
+### Experiment 2: ring + Peterson-Kearns + failures
 
----
+- 10-node ring
+- failures at 5 seconds and 15 seconds
+- periodic checkpointing on ticks
+- rollback token may require multiple passes before stabilizing
 
-### Experiment 2: Ring Topology -- Peterson-Kearns with Failures
+Expected behavior:
 
-| Parameter | Value |
-|---|---|
-| Algorithm | Peterson-Kearns |
-| Topology | Ring |
-| Nodes | 10 |
-| Traffic distribution | Uniform |
-| Failure injection | Nodes 3 and 7 fail after 5 seconds |
-| Duration | 20 seconds |
+- the failed node restores from its last checkpoint
+- dependent nodes may roll back in one or more passes
+- recovery completes twice, once for each injected failure
 
-**Purpose.** Tests the Peterson-Kearns rollback recovery protocol under simulated process failures. The ring topology is the natural structure for the rollback token protocol.
+### Experiment 3: dense random graph + Echo
 
-Two nodes (3 and 7) are failed simultaneously after 5 seconds of normal operation. This creates a challenging recovery scenario:
-- Both failed nodes may have sent messages that create orphan events at multiple other nodes.
-- The two failures may interact: a node that received messages from both failed nodes must handle dependencies on both.
-- The rollback token must circulate multiple times if transitive dependencies propagate.
+- 50 nodes
+- random topology with `p = 0.4`
+- edge labels restricted to `CONTROL`, `PING`, and `GOSSIP`
 
-**Expected observations:**
-- Nodes detect orphan events and roll back to consistent checkpoints.
-- The rollback token circulates at least twice (once to propagate initial rollbacks, once to verify stability).
-- After recovery, no node's state causally depends on lost events.
-- Message counters show rollback-related control traffic in addition to normal data traffic.
+Expected behavior:
+
+- Echo still converges on the `CONTROL` channel
+- non-control traffic sees more drops than in the default experiment
+- overall message volume is high because of the denser topology
 
 ---
 
-### Experiment 3: Dense Graph -- Echo with Extinction
+## 7.5 Computation Initiation and Graph Intake
 
-| Parameter | Value |
-|---|---|
-| Algorithm | Echo with Extinction |
-| Topology | Erdos-Renyi |
-| Nodes | 50 |
-| Edge probability | 0.4 |
-| Traffic distribution | Zipf (skew=0.5) |
-| Edge label restrictions | Many edges restricted to CONTROL only |
-| Duration | 30 seconds |
+The simulator supports both computation-initiation mechanisms mandated by the
+project spec:
 
-**Purpose.** Stress-tests the simulation under high message volume. With 50 nodes and p=0.4, the expected number of edges is approximately 490. Each node has roughly 19.6 neighbors on average.
+- **Timer nodes**: every actor receives an internal `Tick` every
+  `traffic.tickIntervalMs` milliseconds and may emit a sampled background
+  message. Disable by setting the interval to `0`.
+- **Input nodes**: the driver schedules `NodeActor.ExternalInput` deliveries
+  from the optional `sim.externalInputs` list. Each entry names a target
+  node, a delivery time, a kind label, and a free-form payload. Algorithms
+  receive these as `ExternalStimulus(kind, payload)` in their `onMessage`
+  hook (except for the reserved `"FAIL"` kind, which routes to the failure
+  codepath). Experiment 1 exercises both mechanisms simultaneously.
 
-The high edge count means:
-- Many concurrent waves are propagating simultaneously.
-- Extinction must prune waves rapidly to avoid message explosion.
-- The Dropwizard Metrics layer must handle high counter update rates.
+Graphs can be produced by the generator *or* imported from a JSON artifact:
 
-The aggressive edge-label restrictions (many edges limited to CONTROL only) force algorithm messages through a small subset of edges, creating a bottleneck. This tests whether the algorithm converges correctly when most edges cannot carry algorithm messages and validates the enforcement layer under stress.
+- `sim.graph.loadFrom = "output/graph-echo-extinction-50n.json"` replays a
+  previously-written graph
+- the CLI flag `--graph <path>` does the same from the command line
 
-**Expected observations:**
-- The algorithm converges quickly despite restrictions, as the high density ensures that even a small fraction of unrestricted edges provides sufficient connectivity.
-- Total message count is high due to the large number of edges and background traffic.
-- Dropped message counts are substantial due to the aggressive restrictions.
-- Extinction prunes losing waves early, keeping actual algorithm messages well below the O(n * E) worst case.
-
----
+`GraphSerializer` is symmetric: anything it writes (`output/graph-*.json`)
+can be read back verbatim, which gives graders a reproducible NetGameSim-style
+artifact workflow without binding to a specific external generator.
 
 ## 8. Metrics and Observability
 
-### Dropwizard MetricRegistry
+The runtime uses a single shared Dropwizard `MetricRegistry` wrapped by `MetricsCollector`.
 
-The project uses a single shared `MetricRegistry` instance from the Dropwizard Metrics library. The registry is created by `SimulationDriver` at startup and passed to each `NodeActor` during initialization.
+Tracked categories include:
 
-Metric names follow the convention: `<category>.<nodeId>.<metric>` (per-node) or `<category>.global.<metric>` (aggregate).
+- per-node sent counters
+- per-node received counters
+- per-node dropped counters
+- global sent / received / dropped counters
+- algorithm-specific counters emitted through `NodeContext.emitMetric`
 
-### Per-Node Message Counters
+Examples:
 
-Each `NodeActor` maintains the following counters:
+- `node.<id>.sent.<label>`
+- `node.<id>.received.<label>`
+- `node.<id>.dropped.<label>`
+- `algorithm.simulation.failure-injected-node-<id>`
+- `node.<id>.echo.extinctions`
+- `node.<id>.pk.checkpoints`
 
-| Counter | Description |
-|---|---|
-| `messages.node-{id}.sent` | Total messages sent by this node (algorithm + traffic) |
-| `messages.node-{id}.received` | Total messages received and delivered to algorithm/traffic handler |
-| `messages.node-{id}.droppedInbound` | Messages received but dropped due to inbound edge-label filtering |
-| `messages.node-{id}.droppedOutbound` | Messages that the algorithm/traffic generator attempted to send but were blocked by outbound edge-label filtering |
+At shutdown the driver prints a human-readable summary to stdout.
 
-### Global Message Counters
+---
 
-Aggregate counters across all nodes:
-
-| Counter | Description |
-|---|---|
-| `messages.global.totalSent` | Sum of all nodes' sent counters |
-| `messages.global.totalReceived` | Sum of all nodes' received counters |
-| `messages.global.totalDropped` | Sum of all dropped counters (inbound + outbound, all nodes) |
-| `messages.global.trafficSent` | Background traffic messages sent |
-| `messages.global.algorithmSent` | Algorithm-specific messages sent |
-
-### Algorithm-Specific Events
-
-Each algorithm registers its own event counters:
-
-**Echo with Extinction:**
-
-| Counter | Description |
-|---|---|
-| `echo.explores` | Total EchoExplore messages sent |
-| `echo.echoes` | Total EchoEcho messages sent |
-| `echo.extinctions` | Number of waves extinguished (explore received for lower ID) |
-| `echo.leaderAnnouncements` | Number of LeaderAnnounce messages sent |
-
-**Peterson-Kearns:**
-
-| Counter | Description |
-|---|---|
-| `pk.checkpoints` | Total checkpoints taken across all nodes |
-| `pk.rollbackTokenPasses` | Number of times the rollback token was forwarded |
-| `pk.rollbacksPerformed` | Number of nodes that rolled back to a checkpoint |
-| `pk.orphansDetected` | Number of orphan events detected |
-| `pk.dataMessages` | Normal data messages sent between nodes |
-
-### Summary Report on Shutdown
-
-When the simulation completes (either because all algorithm instances report `isComplete` or the configured duration expires), the `SimulationDriver` queries the `MetricRegistry` and prints a summary to stdout:
-
-```
-=== Simulation Summary ===
-Duration:       20.3 seconds
-Nodes:          20
-Edges:          29
-Algorithm:      echo-extinction
-Leader elected: Node 19
-
---- Message Counts ---
-Total sent:           1,247
-Total received:       1,198
-Total dropped:           49
-  Dropped (inbound):     12
-  Dropped (outbound):    37
-Algorithm messages:      683
-Traffic messages:        564
-
---- Algorithm Events ---
-Explores sent:        412
-Echoes sent:          259
-Waves extinguished:    19
-Leader announcements:  12
-
---- Per-Node Breakdown ---
-Node 0:  sent=67  recv=63  dropped=4
-Node 1:  sent=71  recv=68  dropped=3
-...
-```
-
-This report provides a quick overview of the simulation's behavior and is the primary diagnostic tool for validating experiment results.
+This report now matches the code in the repository: the real HOCON schema, the current message names, directional edge filtering, periodic checkpointing in Peterson-Kearns, and the driver’s completion behavior.

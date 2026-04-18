@@ -1,14 +1,18 @@
 package edu.uic.cs553.actor
 
-import akka.actor.{ActorSystem, ActorRef, Props}
+import akka.actor.{ActorSystem, ActorRef}
+import akka.pattern.ask
+import akka.util.Timeout
 import edu.uic.cs553.config.SimConfig
 import edu.uic.cs553.graph.{SimGraph, GraphGenerator, GraphSerializer}
 import edu.uic.cs553.algorithm.DistributedAlgorithm
 import edu.uic.cs553.echo.EchoExtinction
 import edu.uic.cs553.petersonkearns.PetersonKearns
 import edu.uic.cs553.metrics.MetricsCollector
+import edu.uic.cs553.pdf.{DistributionFamily, PDFSampler}
 import scala.concurrent.duration.*
-import scala.concurrent.Await
+import scala.concurrent.{Await, Future}
+import scala.util.Try
 
 /**
  * SimulationDriver.scala -- Orchestrator for the distributed simulation.
@@ -66,27 +70,39 @@ object SimulationDriver:
     // Step 1: Generate the communication graph from configuration.
     // ------------------------------------------------------------------
 
-    val graph: SimGraph = config.graph.topology match
-      case "ring" =>
-        // Ring topology: generates bidirectional ring edges.
-        println("[SimulationDriver] Generating ring topology")
-        GraphGenerator.generateRing(
-          nodeCount     = config.graph.nodeCount,
-          defaultLabels = config.defaultEdgeLabels,
-          pdf           = config.traffic.pdf
-        )
+    // Build the node-level PDF table once so the graph generator can assign
+    // per-node distributions without re-parsing config on every call.
+    val basePdf: Map[String, Double] = resolveBasePdf(config)
+    val pdfFor: Int => Map[String, Double] = (nodeId: Int) =>
+      config.traffic.perNodeOverrides.getOrElse(nodeId, basePdf)
 
-      case _ =>
-        // Default: Erdos-Renyi random graph.
-        println("[SimulationDriver] Generating Erdos-Renyi random graph")
-        GraphGenerator.generateErdosRenyi(
-          nodeCount       = config.graph.nodeCount,
-          edgeProbability = config.graph.edgeProbability,
-          seed            = config.graph.seed,
-          ensureConnected = config.graph.ensureConnected,
-          defaultLabels   = config.defaultEdgeLabels,
-          pdf             = config.traffic.pdf
-        )
+    val graph: SimGraph = config.graphLoadFrom match
+      // If a pre-generated graph file is configured, load it directly.  This
+      // covers the NetGameSim-style "import an existing artifact" workflow.
+      case Some(path) =>
+        println(s"[SimulationDriver] Loading graph from $path")
+        GraphSerializer.fromFile(path)
+
+      case None =>
+        config.graph.topology match
+          case "ring" =>
+            println("[SimulationDriver] Generating ring topology")
+            GraphGenerator.generateRing(
+              nodeCount     = config.graph.nodeCount,
+              defaultLabels = config.defaultEdgeLabels,
+              pdfFor        = pdfFor
+            )
+
+          case _ =>
+            println("[SimulationDriver] Generating Erdos-Renyi random graph")
+            GraphGenerator.generateErdosRenyi(
+              nodeCount       = config.graph.nodeCount,
+              edgeProbability = config.graph.edgeProbability,
+              seed            = config.graph.seed,
+              ensureConnected = config.graph.ensureConnected,
+              defaultLabels   = config.defaultEdgeLabels,
+              pdfFor          = pdfFor
+            ).asUndirected
 
     println(s"[SimulationDriver] Graph generated: " +
             s"${graph.nodes.size} nodes, ${graph.edges.size} edges")
@@ -180,17 +196,15 @@ object SimulationDriver:
     //
     // For each node, compute:
     //   - neighbors: Map[Int, ActorRef] of adjacent nodes.
-    //   - allowedOnEdge: Map[Int, Set[String]] of inbound edge labels.
+    //   - directional inbound and outbound edge-label maps.
     //   - pdf: message probability distribution.
     //   - tick configuration.
     //   - algorithm instances.
     // ------------------------------------------------------------------
 
     graph.nodes.foreach { node =>
-      // Compute neighbor ActorRefs from outgoing edges.
+      // Compute neighbor ids reachable via outgoing edges.
       val neighborIds: List[Int] = graph.outNeighbors(node.id)
-      val neighborRefs: Map[Int, ActorRef] =
-        neighborIds.flatMap(nid => actors.get(nid).map(nid -> _)).toMap
 
       // Compute inbound edge labels: for each neighbor that has an edge
       // TO this node, what message types are allowed?
@@ -212,24 +226,22 @@ object SimulationDriver:
           toId -> graph.edgeLabels(node.id, toId)
         }.toMap
 
-      // Combine inbound and outbound labels for the allowedOnEdge map.
-      // This gives each neighbor the union of labels from both directions.
-      val combinedLabels: Map[Int, Set[String]] =
-        allNeighborIds.map { nid =>
-          nid -> (inboundLabels.getOrElse(nid, Set.empty) ++
-                  outboundLabels.getOrElse(nid, Set.empty))
-        }.toMap
-
       val algorithms = algorithmFactory(node.id)
 
+      // Apply per-node PDF override if configured; otherwise fall back to
+      // the node's own PDF captured in the graph (set by the generator).
+      val nodePdf: Map[String, Double] =
+        config.traffic.perNodeOverrides.getOrElse(node.id, node.pdf)
+
       val initMsg = NodeActor.Init(
-        neighbors     = allNeighborRefs,
-        allowedOnEdge = combinedLabels,
-        pdf           = config.traffic.pdf,
-        tickEnabled   = config.traffic.tickIntervalMs > 0,
-        tickInterval  = config.traffic.tickIntervalMs.milliseconds,
-        seed          = config.graph.seed + node.id, // Per-node deterministic seed
-        algorithms    = algorithms
+        neighbors              = allNeighborRefs,
+        inboundAllowedOnEdge   = inboundLabels,
+        outboundAllowedOnEdge  = outboundLabels,
+        pdf                    = nodePdf,
+        tickEnabled            = config.traffic.tickIntervalMs > 0,
+        tickInterval           = config.traffic.tickIntervalMs.milliseconds,
+        seed                   = config.graph.seed + node.id, // Per-node deterministic seed
+        algorithms             = algorithms
       )
 
       actors(node.id) ! initMsg
@@ -243,6 +255,33 @@ object SimulationDriver:
     // For each (timestamp, nodeId) pair, schedule an ExternalInput("FAIL")
     // message to be sent to the target actor after the specified delay.
     // ------------------------------------------------------------------
+
+    // ------------------------------------------------------------------
+    // Step 9b: Schedule external input stimuli (input-node injections).
+    //
+    // These are non-failure messages delivered from the driver to named
+    // target nodes at specific times.  They support the "input nodes accept
+    // injected messages from the driver" computation-initiation mechanism
+    // required by the project spec.
+    // ------------------------------------------------------------------
+
+    if config.externalInputs.nonEmpty then
+      println(s"[SimulationDriver] Scheduling ${config.externalInputs.size} external input events")
+
+      implicit val extInputEc: scala.concurrent.ExecutionContext = system.dispatcher
+
+      config.externalInputs.foreach { spec =>
+        actors.get(spec.nodeId).foreach { ref =>
+          system.scheduler.scheduleOnce(spec.atMillis.milliseconds) {
+            println(
+              s"[SimulationDriver] External input -> node ${spec.nodeId} at " +
+              s"t=${spec.atMillis}ms: kind=${spec.kind} payload='${spec.payload}'"
+            )
+            ref ! NodeActor.ExternalInput(spec.kind, spec.payload)
+            metrics.recordAlgorithmEvent("simulation", s"external-input-node-${spec.nodeId}")
+          }
+        }
+      }
 
     if config.failures.enabled then
       println(s"[SimulationDriver] Scheduling ${config.failures.injectAt.size} failure injections")
@@ -272,11 +311,31 @@ object SimulationDriver:
       }
 
     // ------------------------------------------------------------------
-    // Step 10: Wait for the configured simulation duration.
+    // Step 10: Wait until completion or the configured maximum duration.
     // ------------------------------------------------------------------
 
-    println(s"[SimulationDriver] Simulation running for ${config.durationSeconds} seconds...")
-    Thread.sleep(config.durationSeconds * 1000L)
+    println(s"[SimulationDriver] Simulation running for up to ${config.durationSeconds} seconds...")
+
+    val maxFailureDelayMs =
+      if config.failures.enabled && config.failures.injectAt.nonEmpty then config.failures.injectAt.max
+      else 0L
+
+    val maxExternalInputDelayMs =
+      if config.externalInputs.nonEmpty then config.externalInputs.map(_.atMillis).max
+      else 0L
+
+    // Hold the driver open until every scheduled driver-side event -- both
+    // failures and external inputs -- has had a chance to fire.  Otherwise
+    // an early Echo/Extinction convergence could cause the simulation to
+    // stop before later stimuli arrive at their target nodes.
+    val minimumRuntimeMs = math.max(maxFailureDelayMs, maxExternalInputDelayMs)
+
+    waitForCompletionOrTimeout(
+      system = system,
+      actors = actors,
+      maxDuration = config.durationSeconds.seconds,
+      minimumRuntime = minimumRuntimeMs.milliseconds
+    )
 
     // ------------------------------------------------------------------
     // Step 11: Send GracefulStop to all actors.
@@ -301,5 +360,81 @@ object SimulationDriver:
 
     println("[SimulationDriver] Shutting down ActorSystem")
     system.terminate()
-    Await.result(system.whenTerminated, 30.seconds)
+    // Scale the timeout with node count to handle large actor systems.
+    val shutdownTimeout = math.max(30, config.graph.nodeCount / 10).seconds
+    Await.result(system.whenTerminated, shutdownTimeout)
     println("[SimulationDriver] Simulation complete")
+
+  /**
+   * Determine the base PDF for a simulation from the traffic configuration.
+   *
+   * Precedence:
+   *   1. An explicit `defaultPdf` table always wins when present.
+   *   2. Otherwise the PDF is synthesised via [[PDFSampler.buildPDF]] using
+   *      the configured family (uniform or zipf) over the non-CONTROL
+   *      message types.  CONTROL is excluded from synthesised PDFs because
+   *      the runtime reserves CONTROL for algorithm traffic.
+   *   3. If neither path yields a PDF, the result is an empty map and the
+   *      runtime simply skips random traffic generation.
+   */
+  private def resolveBasePdf(config: SimConfig): Map[String, Double] =
+    val explicit = config.traffic.pdf
+    if explicit.nonEmpty then explicit
+    else
+      // Strip the CONTROL channel -- it is reserved for algorithm messages.
+      val dataTypes: List[String] =
+        config.messageTypes.filter(_ != "CONTROL")
+
+      if dataTypes.isEmpty then Map.empty[String, Double]
+      else
+        val family: DistributionFamily = config.traffic.family.toLowerCase match
+          case "zipf"    => DistributionFamily.Zipf(config.traffic.zipfSkew)
+          case "uniform" => DistributionFamily.Uniform
+          case _         => DistributionFamily.Uniform // sane default
+        PDFSampler.buildPDF(dataTypes, family)
+
+  /**
+   * Wait until either the configured maximum runtime is reached or every
+   * node reports algorithm completion after the last scheduled failure has
+   * already been injected.
+   */
+  private def waitForCompletionOrTimeout(
+    system: ActorSystem,
+    actors: Map[Int, ActorRef],
+    maxDuration: FiniteDuration,
+    minimumRuntime: FiniteDuration
+  ): Unit =
+    implicit val ec: scala.concurrent.ExecutionContext = system.dispatcher
+    implicit val timeout: Timeout = 2.seconds
+
+    val startedAt = System.nanoTime()
+    val pollInterval = 250.millis
+
+    def elapsed: FiniteDuration =
+      ((System.nanoTime() - startedAt) / 1_000_000L).millis
+
+    def allActorsComplete: Boolean =
+      val statuses: Future[List[NodeActor.CompletionStatus]] =
+        Future.sequence(
+          actors.values.toList.map { ref =>
+            (ref ? NodeActor.GetCompletionStatus).mapTo[NodeActor.CompletionStatus]
+          }
+        )
+
+      Try(Await.result(statuses, 5.seconds))
+        .toOption
+        .exists(_.forall(_.complete))
+
+    @scala.annotation.tailrec
+    def loop(): Unit =
+      val elapsedNow = elapsed
+
+      if elapsedNow >= maxDuration then
+        println(s"[SimulationDriver] Reached configured duration (${maxDuration.toSeconds}s)")
+      else if elapsedNow >= minimumRuntime && allActorsComplete then
+        println("[SimulationDriver] All nodes report completion; stopping early")
+      else
+        Thread.sleep(pollInterval.toMillis)
+        loop()
+
+    loop()

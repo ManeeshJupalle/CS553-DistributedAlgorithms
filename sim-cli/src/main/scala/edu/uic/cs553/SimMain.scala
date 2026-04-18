@@ -30,6 +30,7 @@ import edu.uic.cs553.actor.SimulationDriver
  *   --config <path>       Path to the HOCON configuration file (required).
  *   --algorithm <name>    Override the algorithm setting from the config.
  *                         Supported: "echo-extinction", "peterson-kearns".
+ *   --nodes <count>       Override the number of nodes in the simulation.
  *   --graph <path>        (Reserved) Path to a pre-generated graph JSON file.
  *   --run <seconds>       Override the simulation duration in seconds.
  *   --out <dir>           (Reserved) Output directory for results.
@@ -104,13 +105,35 @@ object SimMain:
             baseConfig.copy(algorithm = algo)
           case None => baseConfig
 
-        val configWithDuration: SimConfig = cliArgs.runDuration match
-          case Some(dur) =>
-            println(s"[SimMain] Overriding duration: ${configWithAlgorithm.durationSeconds}s -> ${dur}s")
-            configWithAlgorithm.copy(durationSeconds = dur)
+        val configWithNodes: SimConfig = cliArgs.nodeCount match
+          case Some(n) =>
+            println(s"[SimMain] Overriding node count: ${configWithAlgorithm.graph.nodeCount} -> $n")
+            configWithAlgorithm.copy(graph = configWithAlgorithm.graph.copy(nodeCount = n))
           case None => configWithAlgorithm
 
-        val finalConfig = configWithDuration
+        val configWithProb: SimConfig = cliArgs.edgeProbability match
+          case Some(p) =>
+            println(s"[SimMain] Overriding edge probability: ${configWithNodes.graph.edgeProbability} -> $p")
+            configWithNodes.copy(graph = configWithNodes.graph.copy(edgeProbability = p))
+          case None => configWithNodes
+
+        val configWithDuration: SimConfig = cliArgs.runDuration match
+          case Some(dur) =>
+            println(s"[SimMain] Overriding duration: ${configWithProb.durationSeconds}s -> ${dur}s")
+            configWithProb.copy(durationSeconds = dur)
+          case None => configWithProb
+
+        // --graph <path> forces the driver to load a pre-generated graph
+        // JSON (NetGameSim-style artifact intake) instead of synthesising
+        // a fresh one.  This lets graders reproduce exact topologies by
+        // checking an artifact into the repo or passing one on the CLI.
+        val configWithGraphPath: SimConfig = cliArgs.graphPath match
+          case Some(path) =>
+            println(s"[SimMain] Overriding graph source: loading from $path")
+            configWithDuration.copy(graphLoadFrom = Some(path))
+          case None => configWithDuration
+
+        val finalConfig = configWithGraphPath
 
         // Log the final configuration.
         println()
@@ -146,11 +169,13 @@ object SimMain:
    * --config, which is validated after parsing).
    */
   private case class CliArgs(
-    configPath:  Option[String] = None,
-    algorithm:   Option[String] = None,
-    graphPath:   Option[String] = None,
-    runDuration: Option[Int]    = None,
-    outputDir:   Option[String] = None
+    configPath:      Option[String] = None,
+    algorithm:       Option[String] = None,
+    nodeCount:       Option[Int]    = None,
+    edgeProbability: Option[Double] = None,
+    graphPath:       Option[String] = None,
+    runDuration:     Option[Int]    = None,
+    outputDir:       Option[String] = None
   )
 
   /**
@@ -176,6 +201,20 @@ object SimMain:
 
         case "--algorithm" :: value :: tail =>
           loop(tail, acc.copy(algorithm = Some(value)))
+
+        case "--nodes" :: value :: tail =>
+          val count = value.toIntOption.getOrElse {
+            System.err.println(s"WARNING: invalid --nodes value '$value', ignoring")
+            acc.nodeCount.getOrElse(10)
+          }
+          loop(tail, acc.copy(nodeCount = Some(count)))
+
+        case "--probability" :: value :: tail =>
+          val prob = value.toDoubleOption.getOrElse {
+            System.err.println(s"WARNING: invalid --probability value '$value', ignoring")
+            acc.edgeProbability.getOrElse(0.3)
+          }
+          loop(tail, acc.copy(edgeProbability = Some(prob)))
 
         case "--graph" :: value :: tail =>
           loop(tail, acc.copy(graphPath = Some(value)))
@@ -205,6 +244,8 @@ object SimMain:
     System.err.println("Options:")
     System.err.println("  --config <path>       Path to HOCON config file (required)")
     System.err.println("  --algorithm <name>    Override algorithm (echo-extinction, peterson-kearns)")
+    System.err.println("  --nodes <count>       Override number of nodes")
+    System.err.println("  --probability <p>     Override edge probability (0.0-1.0)")
     System.err.println("  --graph <path>        Path to pre-generated graph JSON")
     System.err.println("  --run <seconds>       Override simulation duration")
     System.err.println("  --out <dir>           Output directory for results")

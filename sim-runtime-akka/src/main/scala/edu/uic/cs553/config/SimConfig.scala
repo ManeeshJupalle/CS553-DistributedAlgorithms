@@ -1,6 +1,6 @@
 package edu.uic.cs553.config
 
-import com.typesafe.config.{Config, ConfigFactory}
+import com.typesafe.config.{Config, ConfigFactory, ConfigException}
 import scala.jdk.CollectionConverters.*
 
 /**
@@ -48,6 +48,11 @@ import scala.jdk.CollectionConverters.*
  *                         "all" means every node; otherwise a comma-separated
  *                         list of node ids (e.g. "0,3,7").
  * @param failures         Failure injection configuration.
+ * @param externalInputs   Driver-scheduled external stimuli sent to specific
+ *                         input-nodes at specific times (non-failure injections).
+ * @param graphLoadFrom    Optional path to a pre-existing graph JSON.  When set,
+ *                         the driver loads the graph from disk instead of
+ *                         generating a new one (NetGameSim-style artifact intake).
  */
 case class SimConfig(
   graph:             GraphConfig,
@@ -57,7 +62,9 @@ case class SimConfig(
   algorithm:         String,
   durationSeconds:   Int,
   initiators:        String,
-  failures:          FailureConfig
+  failures:          FailureConfig,
+  externalInputs:    List[ExternalInputSpec] = Nil,
+  graphLoadFrom:     Option[String]          = None
 )
 
 /**
@@ -83,16 +90,28 @@ case class GraphConfig(
 /**
  * Traffic generation configuration.
  *
- * @param tickIntervalMs  Interval in milliseconds between periodic ticks.
- *                        Each tick may generate a random message according
- *                        to the PDF.
- * @param pdf             Probability distribution over message types.
- *                        Keys are message type labels; values are
- *                        probabilities that should sum to 1.0.
+ * @param tickIntervalMs Interval in milliseconds between periodic ticks.
+ *                       Each tick may generate a random message according to
+ *                       the PDF.
+ * @param pdf            Base probability distribution over message types.
+ *                       Either parsed directly from an explicit probability
+ *                       table (family = "custom") or synthesised by
+ *                       [[edu.uic.cs553.pdf.PDFSampler.buildPDF]] when family
+ *                       is "uniform" or "zipf".
+ * @param family         Distribution family name: "uniform", "zipf", or
+ *                       "custom".  Defaults to "custom" for backward
+ *                       compatibility with legacy configs.
+ * @param zipfSkew       Skew exponent used when family is "zipf".
+ * @param perNodeOverrides Optional per-node PDF overrides keyed by node id.
+ *                         When set, the listed nodes use their override PDF
+ *                         instead of the base PDF.
  */
 case class TrafficConfig(
-  tickIntervalMs: Int,
-  pdf:            Map[String, Double]
+  tickIntervalMs:   Int,
+  pdf:              Map[String, Double],
+  family:           String                   = "custom",
+  zipfSkew:         Double                   = 1.0,
+  perNodeOverrides: Map[Int, Map[String, Double]] = Map.empty
 )
 
 /**
@@ -108,6 +127,28 @@ case class FailureConfig(
   enabled:   Boolean,
   injectAt:  List[Long],
   failNodes: List[Int]
+)
+
+/**
+ * A single external stimulus delivered by the simulation driver.
+ *
+ * External inputs cover the "input nodes accept injected messages from the
+ * driver" mechanism required by the project spec.  They are scheduled
+ * independently of the failure-injection schedule so that input-triggered
+ * computation (algorithm kick-offs, workload pulses, etc.) can be modelled
+ * without overloading the FAIL semantics.
+ *
+ * @param nodeId   Target node id for the input.
+ * @param atMillis Delivery time relative to simulation start, in ms.
+ * @param kind     Free-form label describing the stimulus (e.g. "STIMULUS",
+ *                 "WAKEUP").  Not interpreted by the runtime beyond routing.
+ * @param payload  Free-form payload string delivered to the algorithm layer.
+ */
+case class ExternalInputSpec(
+  nodeId:   Int,
+  atMillis: Long,
+  kind:     String,
+  payload:  String
 )
 
 // ---------------------------------------------------------------------------
@@ -148,6 +189,10 @@ object SimConfig:
       topology        = gc.getString("topology")
     )
 
+    // Optional pre-generated graph load path. NetGameSim-style artifact intake.
+    val graphLoadFrom: Option[String] =
+      if gc.hasPath("loadFrom") then Some(gc.getString("loadFrom")) else None
+
     // -- Message types --
     val msgTypes: List[String] =
       sim.getStringList("messages.types").asScala.toList
@@ -158,14 +203,41 @@ object SimConfig:
 
     // -- Traffic section --
     val tc = sim.getConfig("traffic")
-    val pdfEntries = tc.getConfigList("defaultPdf").asScala.toList
-    // Map each { msg = "X", p = 0.Y } object into a (String, Double) pair.
-    val pdf: Map[String, Double] =
-      pdfEntries.map(e => e.getString("msg") -> e.getDouble("p")).toMap
+
+    val family: String =
+      if tc.hasPath("family") then tc.getString("family").toLowerCase else "custom"
+
+    val zipfSkew: Double =
+      if tc.hasPath("zipfSkew") then tc.getDouble("zipfSkew") else 1.0
+
+    // Parse the explicit PDF table when provided. When family is uniform/zipf
+    // and no explicit table is given, the driver derives the PDF from
+    // PDFSampler.buildPDF using messageTypes (minus CONTROL, which is reserved).
+    val explicitPdf: Map[String, Double] =
+      if tc.hasPath("defaultPdf") then
+        tc.getConfigList("defaultPdf").asScala.toList
+          .map(e => e.getString("msg") -> e.getDouble("p"))
+          .toMap
+      else Map.empty
+
+    // Per-node PDF overrides. Each entry names a node id and its full PDF.
+    val perNodeOverrides: Map[Int, Map[String, Double]] =
+      if tc.hasPath("perNode") then
+        tc.getConfigList("perNode").asScala.toList.map { entry =>
+          val nodeId = entry.getInt("node")
+          val pdf = entry.getConfigList("pdf").asScala.toList
+            .map(e => e.getString("msg") -> e.getDouble("p"))
+            .toMap
+          nodeId -> pdf
+        }.toMap
+      else Map.empty
 
     val trafficCfg = TrafficConfig(
-      tickIntervalMs = tc.getInt("tickIntervalMs"),
-      pdf            = pdf
+      tickIntervalMs   = tc.getInt("tickIntervalMs"),
+      pdf              = explicitPdf,
+      family           = family,
+      zipfSkew         = zipfSkew,
+      perNodeOverrides = perNodeOverrides
     )
 
     // -- Failures section --
@@ -176,6 +248,19 @@ object SimConfig:
       failNodes = fc.getIntList("failNodes").asScala.toList.map(_.toInt)
     )
 
+    // -- External inputs (driver-scheduled, non-failure stimuli) --
+    val externalInputs: List[ExternalInputSpec] =
+      if sim.hasPath("externalInputs") then
+        sim.getConfigList("externalInputs").asScala.toList.map { entry =>
+          ExternalInputSpec(
+            nodeId   = entry.getInt("node"),
+            atMillis = entry.getLong("atMillis"),
+            kind     = if entry.hasPath("kind") then entry.getString("kind") else "STIMULUS",
+            payload  = if entry.hasPath("payload") then entry.getString("payload") else ""
+          )
+        }
+      else Nil
+
     SimConfig(
       graph             = graphCfg,
       messageTypes      = msgTypes,
@@ -184,5 +269,7 @@ object SimConfig:
       algorithm         = sim.getString("algorithm"),
       durationSeconds   = sim.getInt("durationSeconds"),
       initiators        = sim.getString("initiators"),
-      failures          = failureCfg
+      failures          = failureCfg,
+      externalInputs    = externalInputs,
+      graphLoadFrom     = graphLoadFrom
     )

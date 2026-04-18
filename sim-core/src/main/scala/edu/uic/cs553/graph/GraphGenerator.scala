@@ -56,11 +56,34 @@ object GraphGenerator:
     defaultLabels:   Set[String],
     pdf:             Map[String, Double]
   ): SimGraph =
+    generateErdosRenyi(
+      nodeCount,
+      edgeProbability,
+      seed,
+      ensureConnected,
+      defaultLabels,
+      pdfFor = (_: Int) => pdf
+    )
+
+  /**
+   * Overload accepting a per-node PDF selector.  Every other parameter has the
+   * same meaning as the base overload; the selector lets callers attach
+   * heterogeneous distributions (e.g. Uniform for most nodes, Zipf for a few
+   * "hot" nodes) without rebuilding the generator itself.
+   */
+  def generateErdosRenyi(
+    nodeCount:       Int,
+    edgeProbability: Double,
+    seed:            Long,
+    ensureConnected: Boolean,
+    defaultLabels:   Set[String],
+    pdfFor:          Int => Map[String, Double]
+  ): SimGraph =
     val rng = new Random(seed)
 
-    // Build the node list -- every node gets the same PDF.
+    // Build the node list; each node receives the PDF chosen by `pdfFor`.
     val nodes: List[SimNode] =
-      (0 until nodeCount).map(id => SimNode(id, pdf)).toList
+      (0 until nodeCount).map(id => SimNode(id, pdfFor(id))).toList
 
     // Ensure CONTROL is always among the edge labels.
     val labels: Set[String] = defaultLabels + "CONTROL"
@@ -102,9 +125,21 @@ object GraphGenerator:
     defaultLabels: Set[String],
     pdf:           Map[String, Double]
   ): SimGraph =
+    generateRing(nodeCount, defaultLabels, pdfFor = (_: Int) => pdf)
+
+  /**
+   * Ring overload accepting a per-node PDF selector.  Useful for experiments
+   * where a subset of nodes should emit skewed traffic while the rest stay
+   * uniform.
+   */
+  def generateRing(
+    nodeCount:     Int,
+    defaultLabels: Set[String],
+    pdfFor:        Int => Map[String, Double]
+  ): SimGraph =
     val labels = defaultLabels + "CONTROL"
     val nodes: List[SimNode] =
-      (0 until nodeCount).map(id => SimNode(id, pdf)).toList
+      (0 until nodeCount).map(id => SimNode(id, pdfFor(id))).toList
 
     // Forward edges forming the ring.
     val forwardEdges: List[SimEdge] =

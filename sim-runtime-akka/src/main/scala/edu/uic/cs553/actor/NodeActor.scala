@@ -1,6 +1,6 @@
 package edu.uic.cs553.actor
 
-import akka.actor.{Actor, ActorRef, Props, Timers}
+import akka.actor.{Actor, ActorRef, Props, Stash, Timers}
 import scala.concurrent.duration.*
 import edu.uic.cs553.algorithm.{DistributedAlgorithm, AlgorithmMessage, NodeContext}
 import edu.uic.cs553.metrics.MetricsCollector
@@ -78,9 +78,14 @@ object NodeActor:
    * actors have been created by the SimulationDriver.
    *
    * @param neighbors      Map from neighbor node id to their ActorRef.
-   * @param allowedOnEdge  For each neighbor id, the set of message type
-   *                       labels allowed on the edge from that neighbor
-   *                       to this node.  Used for inbound filtering.
+   * @param inboundAllowedOnEdge  For each neighbor id, the set of message
+   *                              type labels allowed on the edge from that
+   *                              neighbor to this node. Used for inbound
+   *                              filtering.
+   * @param outboundAllowedOnEdge For each neighbor id, the set of message
+   *                              type labels allowed on the edge from this
+   *                              node to that neighbor. Used for outbound
+   *                              filtering.
    * @param pdf            Probability distribution over message types for
    *                       random traffic generation.
    * @param tickEnabled    Whether periodic tick-based traffic generation
@@ -91,13 +96,25 @@ object NodeActor:
    */
   final case class Init(
     neighbors:     Map[Int, ActorRef],
-    allowedOnEdge: Map[Int, Set[String]],
+    inboundAllowedOnEdge:  Map[Int, Set[String]],
+    outboundAllowedOnEdge: Map[Int, Set[String]],
     pdf:           Map[String, Double],
     tickEnabled:   Boolean,
     tickInterval:  FiniteDuration,
     seed:          Long,
     algorithms:    List[DistributedAlgorithm]
   ) extends Msg
+
+  /**
+   * Query the actor for its current algorithm-completion state.
+   *
+   * Used by the simulation driver to support early shutdown when every
+   * node has reached a terminal state.
+   */
+  case object GetCompletionStatus extends Msg
+
+  /** Reply payload for [[GetCompletionStatus]]. */
+  final case class CompletionStatus(nodeId: Int, complete: Boolean)
 
   /**
    * External injection from the simulation driver (e.g. failure commands,
@@ -157,7 +174,7 @@ object NodeActor:
  * @param id      Unique node id.
  * @param metrics Shared metrics collector.
  */
-class NodeActor(val id: Int, val metrics: MetricsCollector) extends Actor with Timers:
+class NodeActor(val id: Int, val metrics: MetricsCollector) extends Actor with Timers with Stash:
 
   import NodeActor.*
 
@@ -213,18 +230,35 @@ class NodeActor(val id: Int, val metrics: MetricsCollector) extends Actor with T
   // ── Receive ──────────────────────────────────────────────────────────
 
   /**
-   * Main message handler.
+   * Pre-initialization message handler.
+   *
+   * Messages arriving before Init are stashed and replayed once the
+   * node is fully initialized.  This prevents a race condition at scale
+   * where early-initialized nodes broadcast algorithm messages to nodes
+   * that have not yet processed their own Init.
+   */
+  override def receive: Receive = waitingForInit
+
+  private def waitingForInit: Receive =
+    case init: Init             => handleInit(init)
+    case GetCompletionStatus    => sender() ! CompletionStatus(id, complete = false)
+    case GracefulStop           => handleGracefulStop()
+    case _                      => stash()  // buffer until Init is processed
+
+  /**
+   * Post-initialization message handler.
    *
    * Pattern-matches on the sealed Msg hierarchy.  The match is
    * exhaustive by construction.
    */
-  override def receive: Receive =
-    case init: Init             => handleInit(init)
+  private def initialized: Receive =
     case Tick                   => handleTick()
     case env: Envelope          => handleEnvelope(env)
     case ext: ExternalInput     => handleExternalInput(ext)
     case wi: WorkItem           => handleWorkItem(wi)
+    case GetCompletionStatus    => sender() ! CompletionStatus(id, currentCompletionState())
     case GracefulStop           => handleGracefulStop()
+    case _: Init                => log.warning(s"Node $id: duplicate Init ignored")
 
   // ── Init handler ─────────────────────────────────────────────────────
 
@@ -237,10 +271,8 @@ class NodeActor(val id: Int, val metrics: MetricsCollector) extends Actor with T
 
     // Store runtime configuration.
     neighbors = init.neighbors
-    allowedOnEdge = init.allowedOnEdge
-    // For outbound filtering, we use the same labels that the receiving
-    // node expects on inbound.  In a symmetric graph these are identical.
-    outboundAllowed = init.allowedOnEdge
+    allowedOnEdge = init.inboundAllowedOnEdge
+    outboundAllowed = init.outboundAllowedOnEdge
     pdf = init.pdf
     rng = new scala.util.Random(init.seed)
     algorithms = init.algorithms
@@ -264,6 +296,11 @@ class NodeActor(val id: Int, val metrics: MetricsCollector) extends Actor with T
     }
 
     isActive = true
+
+    // Switch to the initialized behavior and replay any messages that
+    // arrived before Init (fixes race condition at large node counts).
+    context.become(initialized)
+    unstashAll()
 
   // ── Tick handler ─────────────────────────────────────────────────────
 
@@ -339,8 +376,8 @@ class NodeActor(val id: Int, val metrics: MetricsCollector) extends Actor with T
    * Handle external input from the simulation driver.
    *
    * Currently supports:
-   *   - "FAIL": simulate a node crash by stopping tick timers and
-   *     notifying algorithms.
+   *   - "FAIL": simulate a node crash by notifying algorithms while keeping
+   *     the hosting actor alive so recovery can proceed in-place.
    *   - Other kinds: forward as-is to algorithms via onMessage with
    *     a synthetic message.
    */
@@ -349,9 +386,9 @@ class NodeActor(val id: Int, val metrics: MetricsCollector) extends Actor with T
 
     ext.kind match
       case "FAIL" =>
-        // Simulate node failure: cancel timers and notify algorithms.
-        timers.cancelAll()
-        isActive = false
+        // Deliver a failure notice to the algorithms, but keep the actor
+        // alive so protocols such as Peterson-Kearns can recover in-place
+        // and resume receiving periodic ticks after recovery.
         log.warning(s"Node $id: SIMULATED FAILURE")
         metrics.recordAlgorithmEvent("simulation", s"node-$id-failed")
 
@@ -462,6 +499,15 @@ class NodeActor(val id: Int, val metrics: MetricsCollector) extends Actor with T
       }
       // If rounding errors cause us to miss, return the last entry.
       result.orElse(pdf.keys.lastOption)
+
+  /**
+   * Compute whether every algorithm hosted on this node has completed.
+   *
+   * An empty algorithm list is treated as incomplete so the driver does not
+   * mistakenly stop early in tests or misconfiguration scenarios.
+   */
+  private def currentCompletionState(): Boolean =
+    nodeCtx != null && algorithms.nonEmpty && algorithms.forall(_.isComplete(nodeCtx))
 
 // ===========================================================================
 // NodeContext implementation -- bridge from actor to algorithm

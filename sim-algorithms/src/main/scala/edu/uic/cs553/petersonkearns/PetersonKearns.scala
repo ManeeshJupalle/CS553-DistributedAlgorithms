@@ -197,7 +197,9 @@ enum PKMsg extends AlgorithmMessage:
       failedNode: Int,
       incarnation: Int,
       vectorTime: Map[Int, Int],
-      rollbackSet: Set[Int]
+      rollbackSet: Set[Int],
+      pass: Int,
+      changedInPass: Boolean
   )
 
   /**
@@ -220,9 +222,10 @@ enum PKMsg extends AlgorithmMessage:
   /**
    * Broadcast message indicating that recovery is complete.
    *
-   * @param failedNode The id of the process whose failure triggered recovery.
+   * @param failedNode  The id of the process whose failure triggered recovery.
+   * @param incarnation The recovery-round incarnation for that failed node.
    */
-  case RecoveryComplete(failedNode: Int)
+  case RecoveryComplete(failedNode: Int, incarnation: Int)
 
 // ---------------------------------------------------------------------------
 // Algorithm implementation
@@ -314,11 +317,21 @@ class PetersonKearns(totalNodes: Int) extends DistributedAlgorithm:
   private var rolledBack: Boolean = false
 
   /**
-   * Whether the recovery protocol has completed (used for isComplete).
+   * The recovery round currently being processed on this node, if any.
    *
-   * var justified: set once when RecoveryComplete is received or generated.
+   * Represented as (failedNodeId, failedNodeIncarnation). This lets the
+   * algorithm distinguish consecutive failures of different nodes, or of the
+   * same node across multiple restarts.
    */
-  private var recoveryDone: Boolean = false
+  private var activeRecovery: Option[(Int, Int)] = None
+
+  /**
+   * Recovery rounds that this node has already completed.
+   *
+   * Used to deduplicate RecoveryComplete floods without preventing later,
+   * distinct recovery rounds from being processed.
+   */
+  private var completedRecoveries: Set[(Int, Int)] = Set.empty
 
   /**
    * Running count of algorithm messages sent by this node.
@@ -326,6 +339,18 @@ class PetersonKearns(totalNodes: Int) extends DistributedAlgorithm:
    * var justified: incremented on every send; monotonically increasing.
    */
   private var messagesSent: Long = 0L
+
+  /**
+   * Number of periodic ticks since the most recent checkpoint.
+   *
+   * The simulation has a fixed tick cadence, so a tick-based interval is a
+   * simple deterministic checkpoint schedule without introducing wall-clock
+   * timers inside the algorithm itself.
+   */
+  private var ticksSinceCheckpoint: Int = 0
+
+  /** Checkpoint once every N ticks during normal operation. */
+  private val checkpointIntervalTicks: Int = 5
 
   // -----------------------------------------------------------------------
   // Lifecycle hooks
@@ -365,6 +390,7 @@ class PetersonKearns(totalNodes: Int) extends DistributedAlgorithm:
     // back to.  This mirrors the common real-world practice of
     // checkpointing on startup.
     takeCheckpointInternal(ctx)
+    ticksSinceCheckpoint = 0
 
   // -----------------------------------------------------------------------
   // Message handling
@@ -471,9 +497,11 @@ class PetersonKearns(totalNodes: Int) extends DistributedAlgorithm:
     // Clear the message log -- messages sent before this checkpoint are
     // covered by the checkpoint state and do not need to be replayed.
     messageLog = Nil
+    ticksSinceCheckpoint = 0
 
     ctx.log(s"[PK] Node ${ctx.nodeId} took checkpoint #${checkpoints.size}: " +
       s"incarnation=$incarnation, VC=$snapshot")
+    ctx.emitMetric("pk.checkpoints", 1.0)
 
   // -----------------------------------------------------------------------
   // Failure and recovery
@@ -500,6 +528,7 @@ class PetersonKearns(totalNodes: Int) extends DistributedAlgorithm:
 
       // Increment incarnation to distinguish this restart from previous lives.
       incarnation += 1
+      activeRecovery = Some((ctx.nodeId, incarnation))
       recovering = true
       rolledBack = true
 
@@ -529,24 +558,28 @@ class PetersonKearns(totalNodes: Int) extends DistributedAlgorithm:
         s"restartVC=$restartVC")
 
       // Create and send the rollback token to begin the recovery protocol.
-      val token = PKMsg.RollbackToken(
+      val token: PKMsg.RollbackToken = PKMsg.RollbackToken(
         failedNode = ctx.nodeId,
         incarnation = incarnation,
         vectorTime = restartVC,
-        rollbackSet = Set(ctx.nodeId) // we rolled back by definition
+        rollbackSet = Set(ctx.nodeId), // we rolled back by definition
+        pass = 1,
+        changedInPass = false
       )
 
       ringSuccessor match
         case Some(succId) =>
           ctx.send(succId, token)
           messagesSent += 1
-          ctx.log(s"[PK] Node ${ctx.nodeId} sent RollbackToken to successor $succId")
+          ctx.log(s"[PK] Node ${ctx.nodeId} sent RollbackToken to successor $succId " +
+            s"(pass=${token.pass})")
         case None =>
           // Isolated node -- recovery is trivially complete.
           ctx.log(s"[PK] Node ${ctx.nodeId} has no ring successor; " +
             s"recovery complete.")
           recovering = false
-          recoveryDone = true
+          activeRecovery = None
+          completedRecoveries += ((ctx.nodeId, incarnation))
 
       ctx.emitMetric("pk.messages_sent", messagesSent.toDouble)
     else
@@ -581,25 +614,46 @@ class PetersonKearns(totalNodes: Int) extends DistributedAlgorithm:
       from: Int,
       token: PKMsg.RollbackToken
   ): Unit =
+    val recoveryId = (token.failedNode, token.incarnation)
+    activeRecovery = Some(recoveryId)
+
     ctx.log(s"[PK] Node ${ctx.nodeId} received RollbackToken from $from: " +
       s"failedNode=${token.failedNode}, " +
       s"incarnation=${token.incarnation}, " +
       s"tokenVC=${token.vectorTime}, " +
-      s"rollbackSet=${token.rollbackSet}")
+      s"rollbackSet=${token.rollbackSet}, " +
+      s"pass=${token.pass}, " +
+      s"changedInPass=${token.changedInPass}")
 
     // ---- Check if the token has completed its full circuit ----
     if token.failedNode == ctx.nodeId then
-      // Token has returned to the initiator -- recovery is complete.
-      ctx.log(s"[PK] *** Node ${ctx.nodeId} RECOVERY COMPLETE " +
-        s"(rollback set: ${token.rollbackSet}) ***")
-      recovering = false
-      recoveryDone = true
+      if token.changedInPass then
+        val nextPassToken = token.copy(pass = token.pass + 1, changedInPass = false)
+        ringSuccessor match
+          case Some(succId) =>
+            ctx.send(succId, nextPassToken)
+            messagesSent += 1
+            ctx.log(s"[PK] Node ${ctx.nodeId} starting rollback pass ${nextPassToken.pass} " +
+              s"after observing new rollbacks in pass ${token.pass}")
+          case None =>
+            ctx.log(s"[PK] Node ${ctx.nodeId} has no ring successor during recovery pass rollover")
+        ctx.emitMetric("pk.messages_sent", messagesSent.toDouble)
+      else
+        // Token has returned to the initiator with a stable dependency frontier.
+        ctx.log(s"[PK] *** Node ${ctx.nodeId} RECOVERY COMPLETE " +
+          s"(rollback set: ${token.rollbackSet}, passes=${token.pass}) ***")
+        recovering = false
+        activeRecovery = None
+        completedRecoveries += recoveryId
 
-      // Broadcast RecoveryComplete to all neighbors so every node knows.
-      val completeMsg = PKMsg.RecoveryComplete(failedNode = ctx.nodeId)
-      ctx.broadcast(completeMsg)
-      messagesSent += ctx.neighbors.size
-      ctx.emitMetric("pk.messages_sent", messagesSent.toDouble)
+        // Broadcast RecoveryComplete to all neighbors so every node knows.
+        val completeMsg = PKMsg.RecoveryComplete(
+          failedNode = ctx.nodeId,
+          incarnation = token.incarnation
+        )
+        ctx.broadcast(completeMsg)
+        messagesSent += ctx.neighbors.size
+        ctx.emitMetric("pk.messages_sent", messagesSent.toDouble)
       return // justified: token circuit complete, no further processing needed
 
     // ---- Orphan detection ----
@@ -627,68 +681,74 @@ class PetersonKearns(totalNodes: Int) extends DistributedAlgorithm:
     val mustRollBack = hasOrphanEvents || hasTransitiveDependency
 
     // ---- Perform rollback if needed ----
-    val updatedRollbackSet = if mustRollBack then
-      ctx.log(s"[PK] Node ${ctx.nodeId} ROLLING BACK " +
-        s"(orphanEvents=$hasOrphanEvents, " +
-        s"transitiveDep=$hasTransitiveDependency): " +
-        s"ourVC[$failedNodeId]=$ourComponentForFailed > " +
-        s"tokenVC[$failedNodeId]=$tokenComponentForFailed")
+    val (updatedRollbackSet, updatedVectorTime, changedInPass) =
+      if mustRollBack then
+        ctx.log(s"[PK] Node ${ctx.nodeId} ROLLING BACK " +
+          s"(orphanEvents=$hasOrphanEvents, " +
+          s"transitiveDep=$hasTransitiveDependency): " +
+          s"ourVC[$failedNodeId]=$ourComponentForFailed > " +
+          s"tokenVC[$failedNodeId]=$tokenComponentForFailed")
 
-      rolledBack = true
+        rolledBack = true
 
-      // Find the last safe checkpoint: one where our component for the
-      // failed node does not exceed the token's value.  This ensures we
-      // only keep state that is consistent with what the failed process
-      // has retained.
-      val safeCheckpoint = checkpoints.find { (_, ckptVC) =>
-        ckptVC.getOrElse(failedNodeId, 0) <= tokenComponentForFailed
-      }
+        // Find the last safe checkpoint: one where our component for the
+        // failed node does not exceed the token's value.  This ensures we
+        // only keep state that is consistent with what the failed process
+        // has retained.
+        val safeCheckpoint = checkpoints.find { (_, ckptVC) =>
+          ckptVC.getOrElse(failedNodeId, 0) <= tokenComponentForFailed
+        }
 
-      safeCheckpoint match
-        case Some((ckptInc, ckptVC)) =>
-          vectorClock = scala.collection.mutable.Map.from(ckptVC)
-          // Discard checkpoints taken after the safe one: they contain
-          // orphan state.
-          checkpoints = checkpoints.dropWhile { (_, vc) =>
-            vc.getOrElse(failedNodeId, 0) > tokenComponentForFailed
-          }
-          messageLog = Nil
-          ctx.log(s"[PK] Node ${ctx.nodeId} rolled back to checkpoint " +
-            s"(incarnation=$ckptInc): VC=$ckptVC")
-        case None =>
-          // No safe checkpoint exists -- reset to initial state.
-          ctx.log(s"[PK] Node ${ctx.nodeId} has no safe checkpoint! " +
-            s"Resetting to initial state.")
-          vectorClock = scala.collection.mutable.Map.from(
-            (0 until totalNodes).map(id => id -> 0).toMap
-          )
-          checkpoints = Nil
-          messageLog = Nil
+        safeCheckpoint match
+          case Some((ckptInc, ckptVC)) =>
+            vectorClock = scala.collection.mutable.Map.from(ckptVC)
+            // Discard checkpoints taken after the safe one: they contain
+            // orphan state.
+            checkpoints = checkpoints.dropWhile { (_, vc) =>
+              vc.getOrElse(failedNodeId, 0) > tokenComponentForFailed
+            }
+            messageLog = Nil
+            ctx.log(s"[PK] Node ${ctx.nodeId} rolled back to checkpoint " +
+              s"(incarnation=$ckptInc): VC=$ckptVC")
+          case None =>
+            // No safe checkpoint exists -- reset to initial state.
+            ctx.log(s"[PK] Node ${ctx.nodeId} has no safe checkpoint! " +
+              s"Resetting to initial state.")
+            vectorClock = scala.collection.mutable.Map.from(
+              (0 until totalNodes).map(id => id -> 0).toMap
+            )
+            checkpoints = Nil
+            messageLog = Nil
 
-      ctx.emitMetric("pk.rollbacks", 1.0)
+        ctx.emitMetric("pk.rollbacks", 1.0)
 
-      // Add ourselves to the rollback set so downstream nodes can check
-      // transitive dependencies.
-      token.rollbackSet + ctx.nodeId
-    else
-      ctx.log(s"[PK] Node ${ctx.nodeId} does NOT need to roll back " +
-        s"(ourVC[$failedNodeId]=$ourComponentForFailed <= " +
-        s"tokenVC[$failedNodeId]=$tokenComponentForFailed)")
-      token.rollbackSet
+        (
+          token.rollbackSet + ctx.nodeId,
+          token.vectorTime.merge(vectorClock.toMap),
+          true
+        )
+      else
+        ctx.log(s"[PK] Node ${ctx.nodeId} does NOT need to roll back " +
+          s"(ourVC[$failedNodeId]=$ourComponentForFailed <= " +
+          s"tokenVC[$failedNodeId]=$tokenComponentForFailed)")
+        (token.rollbackSet, token.vectorTime, token.changedInPass)
 
     // ---- Forward the token to our ring successor ----
-    val updatedToken = PKMsg.RollbackToken(
+    val updatedToken: PKMsg.RollbackToken = PKMsg.RollbackToken(
       failedNode = token.failedNode,
       incarnation = token.incarnation,
-      vectorTime = token.vectorTime,
-      rollbackSet = updatedRollbackSet
+      vectorTime = updatedVectorTime,
+      rollbackSet = updatedRollbackSet,
+      pass = token.pass,
+      changedInPass = changedInPass
     )
 
     ringSuccessor match
       case Some(succId) =>
         ctx.send(succId, updatedToken)
         messagesSent += 1
-        ctx.log(s"[PK] Node ${ctx.nodeId} forwarded RollbackToken to successor $succId")
+        ctx.log(s"[PK] Node ${ctx.nodeId} forwarded RollbackToken to successor $succId " +
+          s"(pass=${updatedToken.pass}, changedInPass=${updatedToken.changedInPass})")
       case None =>
         ctx.log(s"[PK] WARNING: Node ${ctx.nodeId} has no ring successor!")
 
@@ -702,24 +762,28 @@ class PetersonKearns(totalNodes: Int) extends DistributedAlgorithm:
    * Handle a RecoveryComplete broadcast.
    *
    * Each node records that recovery is done and forwards the message to
-   * neighbors that haven't seen it yet (simple flooding with dedup via
-   * the [[recoveryDone]] flag).
+   * neighbors that haven't seen it yet (simple flooding with per-round
+   * dedup via [[completedRecoveries]]).
    */
   private def handleRecoveryComplete(
       ctx: NodeContext,
       from: Int,
       msg: PKMsg.RecoveryComplete
   ): Unit =
-    if recoveryDone then
+    val recoveryId = (msg.failedNode, msg.incarnation)
+
+    if completedRecoveries.contains(recoveryId) then
       // Already know about this recovery -- deduplicate.
       ctx.log(s"[PK] Node ${ctx.nodeId} ignoring duplicate RecoveryComplete " +
-        s"for node ${msg.failedNode}")
+        s"for node ${msg.failedNode} incarnation ${msg.incarnation}")
       return // justified: dedup prevents infinite broadcast loops
 
-    ctx.log(s"[PK] Node ${ctx.nodeId} acknowledges recovery of node ${msg.failedNode}")
+    ctx.log(s"[PK] Node ${ctx.nodeId} acknowledges recovery of node ${msg.failedNode} " +
+      s"(incarnation=${msg.incarnation})")
     recovering = false
-    recoveryDone = true
     rolledBack = false
+    activeRecovery = None
+    completedRecoveries += recoveryId
 
     // Forward to all neighbors except the sender to propagate the
     // completion notification across the entire network.
@@ -747,6 +811,10 @@ class PetersonKearns(totalNodes: Int) extends DistributedAlgorithm:
       ctx.log(s"[PK] Node ${ctx.nodeId} skipping tick (recovering)")
       return // justified: recovering nodes must not generate new events
 
+    ticksSinceCheckpoint += 1
+    if ticksSinceCheckpoint >= checkpointIntervalTicks then
+      takeCheckpointInternal(ctx)
+
     // Send an application message to the ring successor if available.
     ringSuccessor.foreach { succId =>
       sendAppMessage(
@@ -768,4 +836,5 @@ class PetersonKearns(totalNodes: Int) extends DistributedAlgorithm:
    * "completes" on its own -- the simulation driver must inject a
    * FailureNotice to trigger the recovery protocol.
    */
-  override def isComplete(ctx: NodeContext): Boolean = recoveryDone
+  override def isComplete(ctx: NodeContext): Boolean =
+    activeRecovery.isEmpty && completedRecoveries.nonEmpty
